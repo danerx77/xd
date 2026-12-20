@@ -1,0 +1,337 @@
+# AGENTS.md — XDelta Folder Patcher
+
+> **ZASADA NR 1:** ten plik jest dokumentacją „żywą”. Każda zmiana w kodzie, strukturze plików, formacie patcha,
+> kanałach IPC, opcjach lub skryptach `.bat` **musi** być od razu odzwierciedlona tutaj (sekcje poniżej + „Dziennik zmian”).
+> Jeśli zmieniasz kod, a nie zmieniasz tego pliku — zadanie jest niedokończone.
+
+Aktualna wersja: **1.1.0** · silnik: **xdelta 3.3.0** · format patcha: **`.xdp` v1/v2**
+
+---
+
+## 1. Cel programu
+
+Nowoczesne GUI do **masowego tworzenia i stosowania patchy xdelta dla całych folderów**
+(np. poprawki do gier, tłumaczenia, mody) – z zachowaniem struktury folderów i podfolderów.
+Inspiracja: [DeltaPatcher](https://github.com/marco-calautti/DeltaPatcher) (GUI do xdelta, ale tylko pojedyncze pliki)
+oraz silnik [xdelta](https://github.com/jmacd/xdelta) (VCDIFF / RFC 3284). Ten projekt rozszerza ideę na **wiele plików naraz**.
+
+### Dwie wersje programu (wybór w `build.bat`)
+
+| Wersja | Technologia | Co potrafi | Rozmiar EXE |
+|---|---|---|---|
+| **Pełna** | Electron + React (katalog `electron/`, `src/`) | buduje **i** stosuje patche, podgląd dopasowania, filtry, log | duży (portable, kilkadziesiąt–sto MB) |
+| **Minimalistyczna (Lite)** | WinForms C# (katalog `lite/`), wbudowany `xdelta3.exe` | **tylko stosuje** patche `.xdp` (ta sama logika co zakładka „Zastosuj patch”) | **< 1 MB** (ok. 0,4 MB) |
+
+Pełna wersja ma dwie zakładki:
+
+| Zakładka | Wejście | Wynik |
+|---|---|---|
+| **Zastosuj patch** | plik `.xdp` + folder główny (oryginał) + miejsce zapisu | zmodyfikowane pliki w tej samej strukturze folderów |
+| **Buduj patch** | folder ze zmodyfikowanymi plikami + folder główny oryginału + **folder wyjściowy** | jeden plik `.xdp` zapisany w folderze wyjściowym |
+
+### Kluczowe funkcje
+- Przeciąganie folderów/plików (drag & drop) lub wybór dialogiem albo wklejenie ścieżki.
+- **Automatyczne odnajdywanie oryginałów** po nazwie i strukturze folderów (patrz §5) – także gdy folder zmodyfikowany ma inny
+  poziom zagnieżdżenia niż oryginał.
+- Weryfikacja SHA-256 pliku źródłowego przed i wyniku po patchowaniu; wykrywanie „już załatane” i „zła wersja pliku”.
+- Tryby zapisu: **nowy folder** (struktura zachowana) albo **w miejscu** (z kopią zapasową w `_xdp_backup/<data>`).
+- Nowe pliki (bez odpowiednika w oryginale) trafiają do patcha w całości.
+- **Pliki bez zmian** (identyczne z oryginałem, SHA-256): wykrywane już w podglądzie (osobny filtr/licznik „Bez zmian”),
+  po budowie widoczna **lista tych plików**; checkbox **„Dołącz pliki bez zmian”** dodaje je do patcha jako pełne kopie
+  (wpis `add` + `identical:true`). Pojedyncze pliki można zaznaczać/odznaczać w tabeli.
+- **Folder główny w patchu**: checkbox **„Dołącz wskazany folder główny”** zapisuje w patchu nazwę wskazanego folderu ze zmodyfikowanymi
+  plikami (`rootFolder`). Przy stosowaniu w trybie „nowy folder” wynik trafia do `<wyjście>/<rootFolder>/…`
+  (checkbox „Odtwórz folder główny z patcha” pozwala to wyłączyć).
+- **Folder wyjściowy patcha** (zakładka „Buduj”): osobne pole wyboru + nazwa pliku; po kliknięciu „Buduj” nie ma okna zapisu.
+- Postęp, anulowanie, dziennik zdarzeń, odznaczanie pojedynczych plików przed budową patcha.
+- Opcje xdelta: poziom kompresji 0–9, kompresja wtórna, okno źródła `-B` (duże pliki), Adler32.
+
+---
+
+## 2. Struktura repozytorium
+
+```
+.
+├── AGENTS.md                 ← ten plik (dokumentacja, MUSI być aktualizowana)
+├── build.bat                 ← menu: [1] pełna (Electron) / [2] minimalistyczna (Lite) / [3] obie → release\
+│                               (też: build.bat full | lite | all)
+├── run.bat                   ← uruchamia pełny program ze źródeł (run.bat rebuild = wymuś przebudowę UI)
+├── electron-builder.yml      ← konfiguracja pakowania pełnego EXE (package.json nie jest ręcznie edytowany)
+├── index.html                ← wejście Vite (tytuł: XDelta Folder Patcher)
+├── package.json / lock       ← zależności (electron, electron-builder – dev; yazl, yauzl – runtime)
+├── vite.config.ts            ← Vite + React + Tailwind 4 + vite-plugin-singlefile (NIE edytować)
+├── bin/                      ← (poza gitem) xdelta3.exe 3.3.0 + xdelta3.version – pobiera scripts/get-xdelta.cjs
+├── build/
+│   └── icon.png              ← ikona aplikacji 1024×1024 (pełna wersja)
+├── scripts/
+│   ├── get-xdelta.cjs        ← pobiera xdelta3.exe z github.com/jmacd/xdelta (v3.3.0, windows-x86_64) do bin/
+│   └── selftest.cjs          ← test rdzenia bez Electrona: node scripts/selftest.cjs
+├── lite/                     ← WERSJA MINIMALISTYCZNA (tylko stosowanie patchy)
+│   ├── XdpLite.cs            ← jeden plik C# 5: Engine (logika, odpowiednik electron/core/apply+match+patchfile) + WinForms UI
+│   └── icon.ico              ← (opcjonalnie) jeśli istnieje, build.bat wstawi go jako ikonę EXE
+├── electron/                 ← część desktopowa pełnej wersji (CommonJS, .cjs bo package.json ma "type":"module")
+│   ├── main.cjs              ← okno, dialogi, IPC, jedno zadanie naraz, ustawienia (userData/settings.json)
+│   ├── preload.cjs           ← contextBridge: window.xdp { call, on, getPathForFile }
+│   └── core/                 ← logika patchowania (bez zależności od Electrona)
+│       ├── index.cjs         ← publiczne API rdzenia
+│       ├── util.cjs          ← skan folderów, SHA-256, ignorowanie, safeJoin, ścieżki ASCII dla xdelta, anulowanie
+│       ├── xdelta.cjs        ← lokalizacja i uruchamianie xdelta3 (encode/decode przez stdin/stdout, flaga -a dla ≥ 3.3)
+│       ├── match.cjs         ← dopasowywanie plików po strukturze folderów (+ „głosowanie” przesunięcia prefiksu)
+│       ├── patchfile.cjs     ← format .xdp (ZIP store + manifest.json): zapis i odczyt
+│       ├── build.cjs         ← analiza (+ wykrywanie plików bez zmian) + budowanie patcha
+│       └── apply.cjs         ← inspekcja, analiza i stosowanie patcha
+└── src/                      ← interfejs React + Tailwind (pełna wersja)
+    ├── main.tsx, index.css
+    ├── App.tsx               ← nagłówek, zakładki, status xdelta, ładowanie ustawień
+    ├── tabs/
+    │   ├── ApplyTab.tsx      ← zakładka „Zastosuj patch”
+    │   └── BuildTab.tsx      ← zakładka „Buduj patch” (foldery, folder wyjściowy, „Zawartość patcha”, lista plików bez zmian)
+    ├── components/
+    │   ├── ui.tsx            ← Card, Button, Badge, Switch, Checkbox, ProgressBar, Stat, Select
+    │   ├── PathPicker.tsx    ← pole wyboru ścieżki z drag&drop
+    │   ├── FileTable.tsx     ← tabela z wyszukiwaniem, filtrami statusów, zaznaczaniem i „pokaż więcej”
+    │   ├── ProgressPanel.tsx ← panel postępu (+ Anuluj) i dziennik zdarzeń
+    │   └── BuildOptionsPanel.tsx ← opcje xdelta / dopasowania / ignorowania (+ domyślne wartości BuildOptions)
+    ├── lib/
+    │   ├── types.ts          ← wszystkie typy (kontrakt UI ↔ backend)
+    │   ├── bridge.ts         ← typowane API do backendu (window.xdp albo mock)
+    │   ├── mock.ts           ← atrapa backendu dla podglądu w przeglądarce (dane demo)
+    │   ├── useJob.ts         ← hook: postęp, log, flaga „w toku” dla jednego zadania
+    │   └── format.ts         ← formatowanie rozmiarów, czasu, ścieżek
+    └── utils/cn.ts
+```
+
+---
+
+## 3. Budowanie i uruchamianie
+
+### Wymagania
+Windows 10/11 x64, [Node.js LTS](https://nodejs.org/) (≥ 18), dostęp do internetu przy pierwszym uruchomieniu
+(npm + pobranie Electrona i xdelta3.exe). Wersja Lite kompiluje się kompilatorem `csc.exe`, który jest częścią Windowsa
+(.NET Framework 4.x) – nic więcej nie trzeba instalować. xdelta 3.3.0 wymaga Windows 8 lub nowszego.
+
+### `build.bat` – budowa EXE (wybór wersji)
+`build.bat` bez argumentu pokazuje menu; można też podać argument `full`, `lite` albo `all`.
+
+| Wybór | Kroki | Wynik w `release\` |
+|---|---|---|
+| **1 / full** – pełna | `npm install` → `get-xdelta.cjs` → `npm run build` (Vite → `dist/index.html`, singlefile) → `electron-builder --win --x64` | `XDelta-Folder-Patcher-<wersja>-portable.exe` |
+| **2 / lite** – minimalistyczna | `npm install --omit=dev` (bez Electrona) → `get-xdelta.cjs` → `csc.exe` (`lite\XdpLite.cs`, `xdelta3.exe` jako zasób) | `XDelta-Patcher-Lite-<wersja>.exe` (< 1 MB) |
+| **3 / all** | obie ścieżki po kolei | oba pliki |
+
+`xdelta3.exe` jest w wersji pełnej dołączany jako `extraResources` (`resources\bin\xdelta3.exe`) – poza archiwum asar;
+w wersji Lite jest **zasobem osadzonym w EXE** (rozpakowywany do `%TEMP%\XDeltaPatcherLite-<wersja>\`).
+Wersja programu pochodzi z `package.json` (zmiana przez `npm version`). `build.bat` generuje `lite\obj\AssemblyInfo.g.cs`.
+Gdyby electron-builder zgłosił błąd „symbolic link”: włącz *Tryb dewelopera* w Windows lub uruchom jako Administrator.
+
+### `run.bat` – uruchomienie pełnego programu ze źródeł
+1. sprawdza Node.js, 2. `npm install` jeśli brak `node_modules\electron`, 3. `get-xdelta.cjs` (sam pomija pobieranie, gdy `bin\xdelta3.exe`
+ma wersję 3.3.0), 4. buduje interfejs (`npm run build`) jeśli brak `dist\index.html` (lub argument `rebuild`), 5. `electron electron\main.cjs`.
+
+### Test rdzenia (bez GUI)
+`node scripts/selftest.cjs` (wymaga xdelta3 w `bin/`, w PATH albo `XDELTA3_PATH=/ścieżka/do/xdelta3`).
+Testuje: dopasowanie po przesuniętej strukturze, budowę, stosowanie (nowy folder / w miejscu), kopię zapasową,
+wykrycie „już załatane” i „zła wersja”, **wykrywanie plików bez zmian, ich dołączanie do patcha, folder główny (v2) i zgodność wsteczną (v1)**.
+`XDP_FORCE_ASCII=1` symuluje ścieżki ASCII-safe z Windows.
+
+### Test wersji Lite
+Na Windows: zbuduj (`build.bat lite`) i zastosuj patch zbudowany pełną wersją. Logikę silnika Lite (klasa `Engine`, plik kończy się
+sekcją UI) można też skompilować pod .NET 8 jako konsolę (bez WinForms; wystarczy shim dla `JavaScriptSerializer`) i uruchomić z
+`XDP_XDELTA3=/ścieżka/xdelta3` – tak zweryfikowano wersję 1.1.0 (nowy folder, w miejscu + backup, „już załatane”, „zła wersja”, rootFolder, identical).
+
+### Podgląd UI w przeglądarce
+`npm run dev` / `npm run build` – bez Electrona `window.xdp` nie istnieje, więc `bridge.ts` używa `mock.ts`
+(dane demonstracyjne + baner „Podgląd w przeglądarce”).
+
+---
+
+## 4. Architektura (pełna wersja)
+
+```
+React UI (src/)  ──bridge.ts──►  window.xdp (preload.cjs)  ──IPC──►  main.cjs  ──►  electron/core/*  ──spawn──►  xdelta3(.exe)
+```
+
+- **Izolacja:** `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`. Renderer ma dostęp tylko do białej listy
+  kanałów z `preload.cjs`.
+- **Koperta odpowiedzi:** każdy handler IPC zwraca `{ ok:true, data }` albo `{ ok:false, error, cancelled }`;
+  `bridge.ts` zamienia to na wyjątek `BridgeError`.
+- **Jedno zadanie naraz:** `runJob()` w `main.cjs` (analiza / budowa / stosowanie). Zdarzenia `job:progress` i `job:log`
+  wysyłane są do okna; `job:cancel` ustawia flagę w kontekście i zabija proces xdelta3.
+- **Ustawienia:** `userData/settings.json` (ostatnie foldery, folder wyjściowy patcha, opcje, tryb zapisu).
+
+### Kanały IPC (`electron/preload.cjs` ↔ `main.cjs`)
+| Kanał | Opis |
+|---|---|
+| `app:info`, `xdelta:info` | wersja aplikacji; ścieżka i wersja xdelta3 |
+| `settings:get`, `settings:set` | ustawienia trwałe |
+| `dialog:folder`, `dialog:openPatch`, `dialog:savePatch` | systemowe okna wyboru (`dialog:savePatch` nie jest już używany przez UI – patch trafia do folderu wyjściowego) |
+| `fs:stat` | sprawdzenie, czy upuszczona ścieżka to plik/folder |
+| `shell:open`, `shell:show` | otwórz folder / pokaż plik w eksploratorze |
+| `build:analyze`, `build:run` | analiza dopasowania (+ flaga `identical`) / budowa patcha |
+| `apply:inspect`, `apply:analyze`, `apply:run` | informacje o patchu / analiza / stosowanie |
+| `job:cancel` | anulowanie bieżącego zadania |
+| zdarzenia `job:progress`, `job:log` | postęp `{stage,label,file,fileIndex,fileCount,fileFrac,overall}` i log `{level,message,time}` |
+
+Żądania:
+- `build:analyze` / `build:run`: `{ modifiedDir, originalDir, options, [outFile, name, description, excluded[]] }`;
+  `options` = `{ level, secondary, checksum, srcWindowMB, allowSuffix, includeIdentical, includeRootFolder, ignore }`.
+  `outFile` składa UI z **folderu wyjściowego** + nazwy patcha.
+- `apply:run`: `{ patchFile, rootDir, mode:'folder'|'inplace', outDir, backup, force, useRootFolder }`.
+
+### Wywołanie xdelta (`core/xdelta.cjs`)
+- encode: `xdelta3 -e -c -f [-a] -<0..9> [-n] [-S <sec>] [-B <bajty>] -s <źródło>`  (wejście: stdin = plik nowy, wyjście: stdout = delta)
+- decode: `xdelta3 -d -c -f [-a] [-S …] [-B <bajty>] -s <źródło>`  (wejście: stdin = delta ze strumienia ZIP, wyjście: stdout = wynik)
+- **xdelta ≥ 3.3.0 – „armor”:** od 3.3.0 xdelta domyślnie liczy BLAKE3 całego pliku i wymaga, by wejście było *seekable*
+  (inaczej: `armor requires a seekable target: /dev/stdin`). Ponieważ dane idą strumieniami, program dodaje **`-a`**
+  (wyłączenie armor) gdy wersja ≥ 3.3 (`xdelta.supportsNoArmor`). Spójność danych zapewnia i tak SHA-256 w manifeście.
+  Starsze wersje xdelta nie znają `-a`, więc nie jest wtedy dodawane.
+- Dane idą **strumieniami** (stdin/stdout): mamy postęp w bajtach, zero plików tymczasowych dla wejścia i brak problemów
+  ze znakami narodowymi w ścieżkach `xdelta3.exe`. Jedyna ścieżka podawana jako argument to źródło `-s`;
+  jeśli zawiera znaki spoza ASCII (Windows), tworzony jest twardy link (albo kopia) w folderze ASCII (`util.prepareSource`) –
+  xdelta 3.2.1+ obsługuje Unicode, ale obejście zostaje jako zabezpieczenie.
+- Wynik jest hashowany SHA-256 „w locie” (Transform na stdout) i porównywany z manifestem.
+- Przy dekodowaniu `-B` ≥ wartości użytej przy budowie (zapisanej w manifeście, min. 64 MB) – wymóg xdelta.
+- Binarka jest szukana: `XDELTA3_PATH` → `resources/bin/` → `<projekt>/bin/` → `cwd/bin/` → PATH.
+
+---
+
+## 5. Dopasowywanie plików po strukturze (`core/match.cjs`, odpowiednik w `lite/XdpLite.cs` → `Engine.Plan`)
+
+Dla pliku o ścieżce względnej `A` szukamy w drugim drzewie pliku o tej samej nazwie (bez rozróżniania wielkości liter)
+i **najdłuższym wspólnym „ogonie” ścieżki** (liczonym w segmentach):
+
+```
+zmodyfikowany: MojeZmiany/Gra/data/maps/level1.bin
+oryginał:      data/maps/level1.bin                 → wspólny ogon = 3 segmenty → dopasowanie „po strukturze”
+```
+
+Statusy: `exact` (identyczna ścieżka), `suffix` (dopasowanie po ogonie), `ambiguous` (kilku równorzędnych kandydatów),
+`new` / `missing` (brak odpowiednika). Flaga `weak` = dopasowano wyłącznie po nazwie pliku (1 segment) – UI ostrzega.
+
+Rozstrzyganie niejednoznaczności: każde jednoznaczne dopasowanie „głosuje” na przesunięcie prefiksów
+`(prefiks_A → prefiks_B)`; przy remisie wygrywa kandydat z największą liczbą głosów. Najczęstsze przesunięcie służy też do ustalenia
+ścieżki **nowych plików** (`mapPath`). Opcja „Inteligentne dopasowanie po strukturze” (`allowSuffix`) wyłącza tryb `suffix`
+(zostaje tylko identyczna ścieżka). Foldery `.xdp-work-*`, `.xdp-ascii`, `_xdp_backup` oraz `Thumbs.db`, `desktop.ini`, `.DS_Store`
+są domyślnie ignorowane.
+
+- **Budowa:** A = plik zmodyfikowany, drzewo = oryginał. W patchu zapisywana jest ścieżka **oryginału** (`storePath`).
+- **Stosowanie:** A = ścieżka z patcha, drzewo = folder główny wskazany przez użytkownika. Plik wynikowy trafia pod ścieżkę
+  **znalezioną w folderze głównym** (`outRel`) – dzięki temu struktura odpowiada folderowi użytkownika.
+  Dopasowywane są wpisy `delta` **oraz** wpisy `add` z flagą `identical` (pliki bez zmian).
+
+---
+
+## 6. Format pliku `.xdp`
+
+Zwykły **ZIP bez kompresji danych** (xdelta już kompresuje; ZIP64 automatycznie > 4 GB; można go otworzyć 7-Zipem):
+
+```
+manifest.json
+d/000001.xdelta    ← delta VCDIFF dla pliku zmodyfikowanego
+a/000002.bin       ← pełna kopia pliku: nowego albo (identical:true) bez zmian względem oryginału
+```
+
+`manifest.json`:
+```jsonc
+{
+  "format": "xdelta-folder-patch", "version": 2,            // 1 = bez nowych funkcji, 2 = rootFolder i/lub identical
+  "name": "…", "description": "…", "createdAt": "ISO", "createdWith": "XDelta Folder Patcher x.y.z", "xdelta": "3.3.0",
+  "rootFolder": "NazwaFolderu",                              // (v2, opcjonalne) nazwa wskazanego folderu ze zmodyfikowanymi plikami
+  "options": { "level": 6, "secondary": "default", "checksum": true, "srcWindowMB": 64 },
+  "files": [
+    { "id": 1, "path": "data/maps/level1.bin", "type": "delta", "entry": "d/000001.xdelta",
+      "sourceSize": 0, "sourceSha256": "…", "targetSize": 0, "targetSha256": "…", "patchSize": 0 },
+    { "id": 2, "path": "data/new.dat", "type": "add", "entry": "a/000002.bin",
+      "targetSize": 0, "targetSha256": "…", "patchSize": 0 },
+    { "id": 3, "path": "data/same.bin", "type": "add", "identical": true, "entry": "a/000003.bin",   // (v2) plik bez zmian
+      "sourceSha256": "…", "targetSize": 0, "targetSha256": "…", "patchSize": 0 }
+  ]
+}
+```
+Zasady kompatybilności: nowszy `version` niż obsługiwany (`VERSION = 2` w `patchfile.cjs`) → czytelny błąd. Patch bez nowych funkcji
+jest nadal zapisywany jako **v1** (czytelny dla starych wersji programu). Ścieżki z manifestu są walidowane
+(`util.safeJoin`: brak `..`, dysków, ścieżek absolutnych); `rootFolder` musi być jednym bezpiecznym segmentem.
+Zmiana formatu = podniesienie `VERSION` w `patchfile.cjs` + zmiana w `lite/XdpLite.cs` (`ReadManifest`) + opis tutaj.
+
+---
+
+## 7. Przepływy
+
+### Buduj patch (`core/build.cjs`)
+1. Skan obu folderów (z filtrem ignorowanych wzorców).
+2. `matchAll` → wiersze (`exact/suffix/ambiguous/new`). **Podgląd (`analyzeForUi`) dodatkowo wykrywa pliki bez zmian**
+   (`markIdentical`: SHA-256 liczone tylko dla par o równym rozmiarze) → flaga `identical` + `identicalCount`.
+   UI pokazuje podgląd; użytkownik może odznaczyć pliki.
+3. Dla każdego pliku: `new` (albo oryginał o rozmiarze 0) → typ `add`; w przeciwnym razie SHA-256 oryginału i zmodyfikowanego –
+   jeśli równe → **„bez zmian”**: z opcją `includeIdentical` trafia do patcha jako `add` + `identical:true`, bez niej jest pomijany
+   (w obu przypadkach wchodzi do listy wyników ze statusem `identical` i flagą `included`); inaczej `xdelta encode` do katalogu
+   roboczego `.xdp-work-*` obok pliku wyjściowego.
+4. Jakikolwiek błąd pliku → **patch nie jest zapisywany** (brak cichych, niepełnych patchy).
+5. Opcja `includeRootFolder` → `manifest.rootFolder = nazwa folderu zmodyfikowanego`. Zapis ZIP (`patchfile.writePatch`) do `*.tmp`
+   i zmiana nazwy na docelową. Katalog roboczy jest usuwany.
+6. Wynik: `{ ok, outFile, patchSize, counts{delta,added,identical,identicalIncluded}, rootFolder, files[], durationMs }`.
+   UI pokazuje listę plików „bez zmian” (z oznaczeniem w patchu / pominięty) i przycisk „Zbuduj ponownie z plikami bez zmian”.
+
+### Zastosuj patch (`core/apply.cjs`, Lite: `Engine.Apply`)
+1. Odczyt manifestu, skan folderu głównego, dopasowanie wpisów `delta` i `add+identical`; zwykłe wpisy `add` mapowane przesunięciem prefiksu.
+2. Tryb „nowy folder” + `rootFolder` w patchu + `useRootFolder` ≠ false → baza zapisu to `<wyjście>/<rootFolder>`.
+3. Dla `delta`: SHA-256 źródła → (= `targetSha256` ⇒ „już załatany”; ≠ `sourceSha256` ⇒ „zła wersja”, pominięty, chyba że
+   włączono „Ignoruj niezgodność”) → `xdelta decode` (delta czytana strumieniem z ZIP) do pliku tymczasowego → weryfikacja SHA-256 wyniku.
+   Dla `add+identical` z odpowiednikiem w folderze głównym: równy SHA ⇒ „już załatany” (w trybie folder – kopia do wyniku, więc wynik jest kompletny),
+   różny ⇒ plik jest odtwarzany z patcha. Bez odpowiednika ⇒ zapis jak nowy plik.
+4. Zapis: tryb **folder** – `<baza>/<outRel>`; tryb **inplace** – oryginał do `<root>/_xdp_backup/<RRRRMMDD-GGMMSS>/<outRel>`
+   (jeśli kopia włączona), potem nowy plik na miejsce (przy błędzie następuje przywrócenie).
+5. Raport: załatane / nowe / już załatane / brak źródła / zła wersja / błędy.
+
+---
+
+## 8. Wersja Lite (`lite/XdpLite.cs`)
+
+- Jeden plik, **C# 5** (kompilator `csc.exe` z .NET Framework 4.x: bez `$""`, `?.`, `nameof`, `out var`, wyrażeń `=>` w członkach).
+  Referencje: System.Windows.Forms, System.Drawing, System.Web.Extensions (`JavaScriptSerializer` do manifestu), System.IO.Compression(.FileSystem).
+- `Engine` = port logiki stosowania: odczyt `.xdp` (`ZipFile`), manifest v1/v2, skan folderu, dopasowanie po strukturze z głosowaniem,
+  SHA-256, `xdelta3.exe -d -c -f -a -B … -s <źródło>` ze strumieniami stdin/stdout, tryby folder/w miejscu, backup, `rootFolder`, `identical`,
+  anulowanie. Zmienna `XDP_XDELTA3` nadpisuje ścieżkę xdelta (testy/diagnostyka).
+- UI (ciemny motyw): plik patcha → folder główny → tryb zapisu + folder wyjściowy → checkboxy (folder główny z patcha, kopia zapasowa,
+  ignoruj niezgodność) → „Zastosuj patch”, pasek postępu, log. Drag & drop: `.xdp` = patch, pierwszy folder = folder główny, drugi = wyjście.
+  Argument wiersza poleceń: ścieżka `.xdp` (np. „Otwórz za pomocą” / upuszczenie pliku na EXE). Ostatnie ścieżki: `%APPDATA%\XDeltaPatcherLite\settings.ini`.
+- Lite **nie buduje** patchy i nie ma podglądu dopasowania (to zadanie pełnej wersji).
+- **Każda zmiana w §6/§7 (format, zasady stosowania) wymaga odpowiedniej zmiany w `lite/XdpLite.cs`.**
+
+---
+
+## 9. Konwencje dla osób (i agentów) zmieniających kod
+
+- Logika patchowania **tylko** w `electron/core/*.cjs` (bez importów z `electron`), żeby dało się ją testować `selftest.cjs`.
+- Nowy kanał IPC: dodaj w `main.cjs` (`handle(...)`), w białej liście `preload.cjs`, w `bridge.ts`, w `mock.ts` i w tabeli §4.
+- Nowe pola wyników/analiz: zaktualizuj `src/lib/types.ts` oraz `mock.ts`.
+- Nowe opcje budowania: `normOptions` w `build.cjs`, `BuildOptions` w `types.ts`, `DEFAULT_BUILD_OPTIONS`, UI (`BuildTab`), mock.
+- Nie edytuj ręcznie `package.json` (zależności tylko przez `npm install`, wersja przez `npm version`) ani `vite.config.ts`.
+- Nowe pliki w `electron/` używają rozszerzenia `.cjs`.
+- Po zmianach: `npx tsc --noEmit`, `node scripts/selftest.cjs`, `npm run build`.
+- Teksty UI są po polsku.
+- Pliki `.bat` zapisuj z końcami linii CRLF i bez polskich znaków w komunikatach (kodowanie konsoli).
+- Wywołania xdelta ze strumieniami wymagają `-a` dla wersji ≥ 3.3.0 (patrz §4) – nie usuwać.
+
+## 10. Znane ograniczenia / pomysły na rozwój
+- Brak obsługi usuwania plików (patch tylko dodaje/zmienia).
+- Brak wsparcia dla pojedynczych plików `.xdelta` z DeltaPatchera/xdelta CLI (można dodać tryb „klasyczny”).
+- Tylko Windows x64 w paczce EXE (kod rdzenia działa też na Linux/macOS, jeśli dostępny jest `xdelta3` w PATH).
+- xdelta 3.3.0 wymaga Windows 8+ (Windows 7 nie jest wspierany).
+- Pliki bez zmian dołączone do patcha powiększają go o pełny rozmiar tych plików (nie są delta-kodowane – delta „identyczna” niczego by nie odtworzyła).
+- Wersja Lite: brak podglądu dopasowania; ścieżki dłuższe niż 260 znaków mogą wymagać włączenia długich ścieżek w Windows.
+- Aplikacje nie są podpisane cyfrowo (SmartScreen może ostrzegać).
+
+## 11. Dziennik zmian
+- **1.1.0**
+  - **xdelta 3.3.0** (`get-xdelta.cjs` pobiera `xdelta3-3.3.0-windows-x86_64.zip`; znacznik wersji `bin/xdelta3.version`);
+    naprawa „armor requires a seekable target” (flaga `-a` dla ≥ 3.3.0).
+  - **Pliki bez zmian:** wykrywanie w podglądzie (licznik, filtr, badge), lista po budowie, checkbox „Dołącz pliki bez zmian”,
+    przycisk „Zbuduj ponownie z plikami bez zmian”; nowy typ wpisu `add + identical` (format v2).
+  - **Folder główny w patchu:** checkbox „Dołącz wskazany folder główny” (`rootFolder`) + „Odtwórz folder główny z patcha” przy stosowaniu.
+  - **Folder wyjściowy patcha** w zakładce „Buduj” (bez okna zapisu po kliknięciu „Buduj”).
+  - **Wersja minimalistyczna (Lite)** – `lite/XdpLite.cs`, EXE < 1 MB, tylko stosowanie patchy.
+  - `build.bat` z wyborem: pełna / minimalistyczna / obie.
+  - Domyślnie ignorowany `_xdp_backup/`; nowy komponent `Checkbox`; rozszerzony `selftest.cjs`.
+- **1.0.0** – pierwsza wersja: zakładki „Zastosuj patch” i „Buduj patch”, format `.xdp` v1, dopasowanie po strukturze,
+  tryby zapisu (nowy folder / w miejscu z kopią), weryfikacja SHA-256, `build.bat`, `run.bat`, selftest.
