@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Test silnika wersji Lite (lite/XdpLite.cs) pod Linuksem/macOS: .NET 8 SDK + xdelta3 (XDELTA3_PATH albo w PATH).
+# Kompiluje tylko klase Engine (bez WinForms) w trybie C# 5 i porownuje wyniki bajt-w-bajt z folderem zmodyfikowanym.
+#   XDELTA3_PATH=/sciezka/xdelta3 bash scripts/litetest/run.sh
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+T="${TMPDIR:-/tmp}/xdp-lite-test"
+XD="${XDELTA3_PATH:-$(command -v xdelta3)}"
+export XDELTA3_PATH="$XD" XDP_XDELTA3="$XD" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+
+W="$T/engine"; mkdir -p "$W"
+awk '/interfejs ───/{exit} {print}' "$ROOT/lite/XdpLite.cs" | grep -v "System.Windows.Forms\|System.Drawing" > "$W/Engine.cs"
+echo "}" >> "$W/Engine.cs"
+cp "$HERE/Shim.cs" "$HERE/Test.cs" "$W/"
+cat > "$W/engine.csproj" <<'X'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><LangVersion>5</LangVersion><ImplicitUsings>disable</ImplicitUsings><Nullable>disable</Nullable><StartupObject>XdpLite.TestMain</StartupObject><NoWarn>CA1416</NoWarn></PropertyGroup>
+</Project>
+X
+(cd "$W" && dotnet build -c Release ${APPLY_ONLY:+-p:DefineConstants=APPLY_ONLY} -o "$W/out" 2>&1 | grep -E "error|Build succeeded" | sort -u)
+
+node "$HERE/gen.cjs" "$T/fx"
+FX="$T/fx"; M="$FX/mod/MojaGra"; RUN="dotnet $W/out/engine.dll"
+fail() { echo "BLAD TESTU: $1"; exit 1; }
+
+echo "> nowy folder"
+rm -rf "$FX/out"; (cd "$T" && $RUN "$FX/patch.xdp" "$FX/orig" "$FX/out" folder | tail -3)
+for f in romfs/bin/appli/x.arc romfs/bin/same.bin romfs/bin/zażółć.dat exefs/main.npdm; do
+  cmp "$FX/out/MojaGra/$f" "$M/$f" || fail "$f"; echo "  ok  - $f"
+done
+[ ! -e "$FX/out/MojaGra/bin" ] || fail "powstal folder bin/ obok romfs/"
+
+echo "> w miejscu + kopia zapasowa"
+rm -rf "$FX/ip"; cp -r "$FX/orig" "$FX/ip"; (cd "$T" && $RUN "$FX/patch.xdp" "$FX/ip" x inplace | tail -1)
+cmp "$FX/ip/bin/appli/x.arc" "$M/romfs/bin/appli/x.arc" || fail "inplace"; echo "  ok  - plik zalatany w miejscu"
+ls "$FX/ip/_xdp_backup"/*/bin/appli/x.arc >/dev/null || fail "brak backupu"; echo "  ok  - backup"
+
+echo "> folder wyjsciowy wewnatrz folderu glownego (dwa uruchomienia, bez dubli)"
+rm -rf "$FX/o2"; cp -r "$FX/orig" "$FX/o2"
+for i in 1 2; do (cd "$T" && $RUN "$FX/patch.xdp" "$FX/o2" "$FX/o2/out" folder | tail -1 | grep -q "failed=0 ") || fail "uruchomienie $i"; done
+echo "  ok  - 2 uruchomienia"
+echo "> samodzielny patcher .exe (stopka zgodna z rdzeniem Node)"
+XDP_LITE_STUB="$T/fake-stub.exe" node -e "
+const fs=require('fs');const core=require('$ROOT/electron/core/index.cjs');
+fs.writeFileSync('$T/fake-stub.exe',Buffer.concat([Buffer.from('MZ'),Buffer.alloc(4000,7)]));
+core.exe.makeExe({patchFile:'$FX/patch.xdp',outFile:'$T/node.exe'}).then(()=>process.exit(0),e=>{console.error(e);process.exit(1)});"
+rm -f "$T/lite.exe"
+(cd "$T" && $RUN --selfcheck "$T/node.exe" "$FX/patch.xdp" "$T/lite.exe" | tail -1 | grep -q "SELFCHECK ok") || fail "stopka .exe (Lite czyta plik z Node albo odwrotnie)"
+node -e "
+const core=require('$ROOT/electron/core/index.cjs');
+core.exe.readFooter('$T/lite.exe').then(f=>{if(!f||f.payloadLen!==require('fs').statSync('$FX/patch.xdp').size)process.exit(1)},()=>process.exit(1));" || fail "Node nie czyta stopki z pliku zrobionego przez Lite"
+echo "  ok  - stopka .exe: Node <-> Lite"
+echo "> sumy: zgodnosc Lite <-> Node (CRC-32, MD5, SHA-1, SHA-256, SHA-512)"
+HF="$FX/mod/MojaGra/romfs/bin/appli/x.arc"
+LITE_H="$(cd "$T" && $RUN --hash "$HF" crc32,md5,sha1,sha256,sha512 | sort)"
+NODE_H="$(node -e "
+const C=require('$ROOT/electron/core/checksum.cjs');
+C.hashFile('$HF',C.ALL).then(h=>{for(const k of Object.keys(h))console.log('HASH '+k+' '+h[k]);});" | sort)"
+[ "$LITE_H" == "$NODE_H" ] || fail "sumy Lite != Node"
+echo "  ok  - 5 algorytmow identycznych w Lite i Node"
+
+echo "> integralnosc patcha (Lite)"
+(cd "$T" && $RUN --verify "$FX/patch.xdp" | tail -1 | grep -q "bad=0") || fail "verify poprawnego patcha"
+node -e "
+const fs=require('fs');const b=fs.readFileSync('$FX/patch.xdp');
+const core=require('$ROOT/electron/core/index.cjs');
+core.apply.inspect('$FX/patch.xdp').then(async i=>{
+  const pf=require('$ROOT/electron/core/patchfile.cjs');const p=await pf.openPatch('$FX/patch.xdp');
+  const d=i.files.find(f=>f.type==='delta');const m=p.manifest.files.find(f=>f.path===d.path);
+  const rs=await p.openStream(m.entry);const ch=[];for await(const c of rs)ch.push(c);p.close();
+  const buf=Buffer.concat(ch);const at=b.indexOf(buf);b[at+Math.floor(buf.length/2)]^=0xff;fs.writeFileSync('$FX/broken.xdp',b);});"
+VB="$(cd "$T" && $RUN --verify "$FX/broken.xdp" | tail -1 || true)"; [ "$VB" == "VERIFY checked=4 bad=1 legacy=0" ] || fail "verify uszkodzonego patcha: $VB"
+echo "  ok  - poprawny: bad=0, uszkodzony: bad=1"
+
+echo "> patch wbudowany w .exe czytany w miejscu (bez %TEMP%)"
+BEFORE=$(ls "${TMPDIR:-/tmp}" | grep -c -E "XDeltaPatcherLite|xdp-embedded" || true)
+(cd "$T" && $RUN --verify "$T/node.exe" | tail -1 | grep -q "bad=0") || fail "verify .exe"
+rm -rf "$FX/out-exe"; (cd "$T" && $RUN "$T/node.exe" "$FX/orig" "$FX/out-exe" folder | tail -1 | grep -q "failed=0 ") || fail "apply z .exe"
+cmp "$FX/out-exe/MojaGra/romfs/bin/appli/x.arc" "$M/romfs/bin/appli/x.arc" || fail "wynik z .exe"
+AFTER=$(ls "${TMPDIR:-/tmp}" | grep -c -E "XDeltaPatcherLite|xdp-embedded" || true)
+[ "$BEFORE" == "$AFTER" ] || fail "cos wypakowano do TEMP"
+[ ! -e "$FX/out-exe/MojaGra/.xdp-work-"* ] 2>/dev/null || true
+ls -d "$FX/out-exe"/.xdp-work-* >/dev/null 2>&1 && fail "zostal folder roboczy (xdelta3.exe) po pracy"
+echo "  ok  - apply z .exe: wynik zgodny, nic w TEMP, brak folderu roboczego po pracy"
+
+if [ -z "${APPLY_ONLY:-}" ]; then
+echo "> budowa patcha silnikiem Lite -> stosowanie w Node (foldery)"
+rm -rf "$T/lb"; mkdir -p "$T/lb"
+(cd "$T" && $RUN --build "$FX/mod/MojaGra" "$FX/orig" "$T/lb/lite.xdp" exe identical | tail -1 | grep -q "BUILT delta=") || fail "budowa Lite"
+node -e "
+const core=require('$ROOT/electron/core/index.cjs');
+const ctx=()=>core.createContext({onLog(){},onProgress(){}});
+(async()=>{
+ const i=await core.apply.inspect('$T/lb/lite.xdp');
+ if(i.version!==4||i.checksums.join()!=='crc32,md5,sha1,sha256'||!i.entryHashes) throw new Error('manifest Lite: '+JSON.stringify([i.version,i.checksums,i.entryHashes]));
+ const v=await core.apply.verifyPatch({patchFile:'$T/lb/lite.xdp'},ctx());
+ if(!v.ok) throw new Error('Node verifyPatch na patchu z Lite: '+JSON.stringify(v));
+ const ve=await core.apply.verifyPatch({patchFile:'$T/lb/lite.exe'},ctx());
+ if(!ve.ok||!ve.embedded) throw new Error('verify .exe z Lite');
+ const r=await core.apply.run({patchFile:'$T/lb/lite.xdp',rootDir:'$FX/orig',outDir:'$T/lb/out',mode:'folder'},ctx());
+ if(!r.ok||!r.verifiedWritten) throw new Error('apply Node na patchu z Lite');
+})().catch(e=>{console.error(e);process.exit(1)});" || fail "Node nie czyta patcha zbudowanego przez Lite"
+for f in romfs/bin/appli/x.arc romfs/bin/same.bin exefs/main.npdm; do
+  cmp "$T/lb/out/mod/$f" "$M/$f" 2>/dev/null || cmp "$T/lb/out/MojaGra/$f" "$M/$f" || fail "Node apply (patch z Lite): $f"
+done
+[ -f "$T/lb/lite.sha256" ] || fail "brak pliku .sha256"
+grep -q "$(sha256sum "$T/lb/lite.xdp" | cut -d' ' -f1)" "$T/lb/lite.sha256" || fail "suma w .sha256"
+echo "  ok  - patch z Lite: manifest v4, verifyPatch Node OK, apply Node OK, plik .sha256"
+echo "> ten sam patch z Lite stosowany przez Lite"
+rm -rf "$T/lb/out2"; (cd "$T" && $RUN "$T/lb/lite.xdp" "$FX/orig" "$T/lb/out2" folder | tail -1 | grep -q "failed=0 ") || fail "apply Lite patch Lite"
+echo "  ok  - Lite -> Lite"
+echo "> para plikow .txt -> .jpg (Lite buduje, Node stosuje)"
+mkdir -p "$T/pr/o" "$T/pr/m" "$T/pr/root"; printf '1' > "$T/pr/o/1.txt"; printf '1' > "$T/pr/root/1.txt"
+head -c 30000 /dev/urandom > "$T/pr/m/1.jpg"
+(cd "$T" && $RUN --build "$T/pr/m/1.jpg" "$T/pr/o/1.txt" "$T/pr/para.xdp" exe | tail -1 | grep -q "pair=True") || fail "para plikow Lite"
+node -e "
+const core=require('$ROOT/electron/core/index.cjs');
+const ctx=()=>core.createContext({onLog(){},onProgress(){}});
+core.apply.run({patchFile:'$T/pr/para.exe',rootDir:'$T/pr/root',outDir:'$T/pr/wynik',mode:'folder'},ctx()).then(r=>{if(!r.ok)process.exit(1)},()=>process.exit(1));" || fail "Node apply pary z .exe z Lite"
+cmp "$T/pr/wynik/1.jpg" "$T/pr/m/1.jpg" || fail "wynik pary"
+echo "  ok  - 1.txt -> 1.jpg: patch i samodzielny .exe z Lite dzialaja w Node"
+fi
+echo "WSZYSTKIE TESTY LITE OK"

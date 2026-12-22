@@ -1,0 +1,548 @@
+'use strict';
+/**
+ * Stosowanie patcha: plik .xdp + folder główny (oryginał) -> pliki zmodyfikowane
+ * z zachowaniem struktury folderów (w nowym folderze albo w miejscu z kopią zapasową).
+ */
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const { Transform } = require('stream');
+const { pipeline } = require('stream/promises');
+const xdelta = require('./xdelta.cjs');
+const patchfile = require('./patchfile.cjs');
+const { matchAll, mapPath } = require('./match.cjs');
+const { DEFAULT_IGNORE } = require('./build.cjs');
+const U = require('./util.cjs');
+const C = require('./checksum.cjs');
+
+/** Algorytmy, które patch zapisał dla źródła/wyniku (SHA-256 jest zawsze). */
+const algosOf = (h) => ['sha256', ...Object.keys(h || {}).filter((k) => k !== 'sha256' && C.ALGOS[k])];
+const wantSource = (e) => ({ ...(e.sourceHashes || {}), sha256: e.sourceSha256 });
+const wantTarget = (e) => ({ ...(e.targetHashes || {}), sha256: e.targetSha256 });
+const algoNames = (list) => list.map((a) => C.ALGOS[a].label).join(', ');
+
+/** Nazwa folderu głównego z manifestu (jeden bezpieczny segment) albo ''. */
+function safeRootFolder(name) {
+  const n = String(name || '').trim();
+  if (!n || n === '.' || n === '..' || /[\\/:*?"<>|]/.test(n)) return '';
+  return n;
+}
+
+/** Ścieżka z folderu zmodyfikowanego (`outPath`, format v3) – znormalizowana albo ''. */
+function layoutOf(e) {
+  const raw = String((e && e.outPath) || '');
+  const parts = raw.split(/[\\/]+/).filter((x) => x && x !== '.');
+  if (!parts.length || parts.some((x) => x === '..' || x.includes(':'))) return '';
+  return parts.join('/');
+}
+
+async function inspect(patchFile) {
+  if (!patchFile) throw new Error('Nie wskazano pliku patcha.');
+  const p = await patchfile.openPatch(patchFile);
+  try {
+    const m = p.manifest;
+    const st = await fsp.stat(patchFile);
+    let target = 0;
+    let delta = 0;
+    let added = 0;
+    let identical = 0;
+    let layout = 0;
+    for (const f of m.files) {
+      target += f.targetSize || 0;
+      if (layoutOf(f)) layout++;
+      if (f.type === 'delta') delta++;
+      else if (f.identical) identical++;
+      else added++;
+    }
+    return {
+      name: m.name,
+      description: m.description || '',
+      createdAt: m.createdAt,
+      createdWith: m.createdWith,
+      xdelta: m.xdelta,
+      options: m.options,
+      version: m.version,
+      patchSize: st.size,
+      fileCount: m.files.length,
+      deltaCount: delta,
+      addedCount: added,
+      identicalCount: identical,
+      rootFolder: safeRootFolder(m.rootFolder),
+      embedded: !!p.embedded,
+      pair: !!m.pair || (m.files.length === 1 && !!layoutOf(m.files[0]) && layoutOf(m.files[0]) !== m.files[0].path),
+      checksums: algosUsed(m),
+      entryHashes: !!(m.checksums && m.checksums.entryHashes),
+      hasLayout: layout > 0,
+      layoutTop: layoutTopFolders(m.files),
+      targetTotal: target,
+      files: m.files.map((f) => ({
+        path: f.path,
+        outPath: layoutOf(f) || undefined,
+        type: f.type,
+        identical: !!f.identical,
+        targetSize: f.targetSize,
+        patchSize: f.patchSize,
+        sourceSize: f.sourceSize,
+      })),
+    };
+  } finally {
+    p.close();
+  }
+}
+
+/** Algorytmy sum zapisane w patchu (zawsze SHA-256; nowsze patche także CRC-32/MD5/SHA-1…). */
+function algosUsed(m) {
+  const set = new Set(['sha256']);
+  if (m.checksums && Array.isArray(m.checksums.algorithms)) for (const a of m.checksums.algorithms) if (C.ALGOS[a]) set.add(a);
+  for (const f of m.files) {
+    for (const h of [f.sourceHashes, f.targetHashes]) if (h) for (const k of Object.keys(h)) if (C.ALGOS[k]) set.add(k);
+  }
+  return C.ALL.filter((a) => set.has(a));
+}
+
+/** Foldery najwyższego poziomu w strukturze folderu zmodyfikowanego (np. exefs, romfs). */
+function layoutTopFolders(files) {
+  const set = new Set();
+  for (const f of files) {
+    const l = layoutOf(f);
+    if (l && l.includes('/')) set.add(l.split('/')[0]);
+  }
+  return [...set].sort();
+}
+
+async function assertDir(p, label) {
+  if (!p) throw new Error(`Nie wskazano folderu: ${label}`);
+  let st;
+  try {
+    st = await fsp.stat(p);
+  } catch {
+    throw new Error(`Folder nie istnieje: ${label} (${p})`);
+  }
+  if (!st.isDirectory()) throw new Error(`To nie jest folder: ${label} (${p})`);
+}
+
+async function plan(patch, rootDir, ctx, options = {}) {
+  const ignore = U.compileIgnore(options.ignore != null ? options.ignore : DEFAULT_IGNORE);
+  ctx.progress({ stage: 'scan', label: 'Skanowanie folderu głównego…', overall: 0 }, true);
+  const rootFiles = await U.walk(rootDir, { ignore, ctx });
+  ctx.check();
+  const entries = patch.manifest.files;
+  // dopasowujemy wpisy delta oraz pliki „bez zmian” (add + identical) – one też mają odpowiednik w folderze głównym
+  const deltas = entries.filter((e) => e.type === 'delta' || e.identical).map((e) => ({ rel: e.path, entry: e }));
+  const { results, offset } = matchAll(deltas, rootFiles, { allowSuffix: options.allowSuffix !== false });
+  const byPath = new Map(results.map((r) => [r.item.entry.path, r]));
+  const rows = entries.map((e) => {
+    if (e.type === 'add' && !e.identical) {
+      return {
+        path: e.path,
+        type: 'add',
+        status: 'add',
+        targetSize: e.targetSize,
+        patchSize: e.patchSize,
+        outRel: mapPath(e.path, offset),
+        layoutRel: layoutOf(e),
+        entry: e,
+        candidates: [],
+      };
+    }
+    const r = byPath.get(e.path);
+    if (e.identical && (!r || !r.file)) {
+      // plik bez zmian, którego nie ma w folderze głównym – zostanie odtworzony z patcha
+      return {
+        path: e.path,
+        type: 'add',
+        identical: true,
+        status: 'add',
+        targetSize: e.targetSize,
+        patchSize: e.patchSize,
+        outRel: mapPath(e.path, offset),
+        layoutRel: layoutOf(e),
+        entry: e,
+        candidates: [],
+      };
+    }
+    if (!r || !r.file) {
+      return { path: e.path, type: 'delta', status: 'missing', targetSize: e.targetSize, patchSize: e.patchSize, sourceSize: e.sourceSize, layoutRel: layoutOf(e), entry: e, candidates: [] };
+    }
+    return {
+      path: e.path,
+      type: e.type === 'add' ? 'add' : 'delta',
+      identical: !!e.identical,
+      status: r.status,
+      weak: !!r.weak,
+      targetSize: e.targetSize,
+      patchSize: e.patchSize,
+      sourceSize: e.sourceSize,
+      rootRel: r.file.rel,
+      rootAbs: r.file.abs,
+      rootSize: r.file.size,
+      sizeOk: r.file.size === (e.identical ? e.targetSize : e.sourceSize),
+      outRel: r.file.rel,
+      layoutRel: layoutOf(e),
+      entry: e,
+      candidates: r.candidates,
+    };
+  });
+  return { rows, offset, rootCount: rootFiles.length };
+}
+
+async function analyze({ patchFile, rootDir, options }, ctx) {
+  await assertDir(rootDir, 'folder główny (oryginał)');
+  const patch = await patchfile.openPatch(patchFile);
+  try {
+    const p = await plan(patch, rootDir, ctx, options);
+    const counts = { exact: 0, suffix: 0, ambiguous: 0, missing: 0, add: 0 };
+    for (const r of p.rows) counts[r.status]++;
+    return {
+      rows: p.rows.map(({ entry, rootAbs, ...rest }) => rest),
+      rootFolder: safeRootFolder(patch.manifest.rootFolder),
+      counts,
+      rootCount: p.rootCount,
+      offset: p.offset && (p.offset.from || p.offset.to) ? p.offset : null,
+    };
+  } finally {
+    patch.close();
+  }
+}
+
+const stamp = () => {
+  const d = new Date();
+  const z = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`;
+};
+
+async function run(req, ctx) {
+  const started = Date.now();
+  const { patchFile, rootDir } = req;
+  const mode = req.mode === 'inplace' ? 'inplace' : 'folder';
+  const force = !!req.force;
+  const backup = req.backup !== false;
+  const verifyWritten = req.verifyWritten !== false; // po zapisie wczytaj plik z dysku i porównaj WSZYSTKIE sumy z patcha
+  await assertDir(rootDir, 'folder główny (oryginał)');
+  let destBase;
+  if (mode === 'folder') {
+    if (!req.outDir) throw new Error('Nie wskazano folderu wyjściowego.');
+    if (path.resolve(req.outDir).toLowerCase() === path.resolve(rootDir).toLowerCase()) {
+      throw new Error('Folder wyjściowy jest taki sam jak folder główny. Wybierz inny albo użyj trybu „w miejscu”.');
+    }
+    destBase = req.outDir;
+  } else destBase = rootDir;
+
+  const x = await xdelta.locate();
+  ctx.log('info', `xdelta3 ${x.version} (${x.path})`);
+  const patch = await patchfile.openPatch(patchFile);
+  let work;
+  try {
+    // folder główny zapisany w patchu: w trybie „nowy folder” wynik trafia do <wyjście>/<folder główny>/…
+    const rootFolder = safeRootFolder(patch.manifest.rootFolder);
+    if (mode === 'folder' && rootFolder && req.useRootFolder !== false) {
+      destBase = U.safeJoin(destBase, rootFolder);
+      ctx.log('info', `Folder główny z patcha: ${rootFolder}`);
+    }
+    const p = await plan(patch, rootDir, ctx, req.options);
+    const rows = p.rows;
+    // Struktura folderu zmodyfikowanego (np. romfs/…, exefs/…) – tylko w trybie „nowy folder”.
+    // W trybie „w miejscu” pliki trafiają tam, gdzie leży oryginał w folderze głównym.
+    const useLayout = mode === 'folder' && req.useLayout !== false;
+    let layoutN = 0;
+    for (const r of rows) {
+      r.finalRel = useLayout && r.layoutRel ? r.layoutRel : r.outRel;
+      if (useLayout && r.layoutRel) layoutN++;
+    }
+    if (layoutN) ctx.log('info', `Struktura folderu zmodyfikowanego z patcha: ${layoutN} plik(ów) trafi do ścieżek zgodnych z folderem źródłowym patcha`);
+    else if (mode === 'folder' && req.useLayout !== false) ctx.log('info', 'Patch bez zapisanej struktury (starszy format) – ścieżki wynikowe wg folderu głównego.');
+    await U.ensureDir(destBase);
+    work = await U.makeWorkDir(destBase);
+    const backupRoot = path.join(rootDir, '_xdp_backup', stamp());
+    let backupUsed = false;
+
+    let total = 1;
+    for (const r of rows) total += (r.type === 'delta' ? (r.sourceSize || 0) + (r.targetSize || 0) : (r.targetSize || 0) * (r.rootAbs ? 2 : 1)) + (verifyWritten ? r.targetSize || 0 : 0);
+    let done = 0;
+    const report = (label, file, idx, frac) =>
+      ctx.progress({
+        stage: 'apply',
+        label,
+        file,
+        fileIndex: idx,
+        fileCount: rows.length,
+        fileFrac: Math.min(1, frac),
+        overall: Math.min(0.99, done / total),
+      });
+
+    const counts = { patched: 0, added: 0, already: 0, missing: 0, mismatch: 0, failed: 0 };
+    const files = [];
+
+    const finalize = async (tmp, outRel) => {
+      const dest = U.safeJoin(destBase, outRel);
+      if (mode === 'inplace' && (await U.exists(dest))) {
+        if (backup) {
+          const bpath = U.safeJoin(backupRoot, outRel);
+          await U.moveFile(dest, bpath);
+          backupUsed = true;
+          try {
+            await U.moveFile(tmp, dest);
+          } catch (e) {
+            await U.moveFile(bpath, dest).catch(() => {});
+            throw e;
+          }
+          return dest;
+        }
+        await fsp.unlink(dest);
+      }
+      await U.moveFile(tmp, dest);
+      return dest;
+    };
+
+    /** Weryfikacja zapisanego pliku (z dysku) wszystkimi sumami z patcha. */
+    const verifyDisk = async (dest, e, label, i) => {
+      const want = wantTarget(e);
+      let seen = 0;
+      const h = await C.hashFile(dest, algosOf(e.targetHashes), {
+        ctx,
+        onBytes: (n) => {
+          done += n;
+          seen += n;
+          report('Weryfikacja zapisanego pliku', label, i, e.targetSize ? seen / e.targetSize : 1);
+        },
+      });
+      const bad = C.diffHashes(want, h);
+      if (bad.length) throw new Error(`Weryfikacja zapisanego pliku nie powiodła się (niezgodne sumy: ${algoNames(bad)})${backupUsed ? ' – oryginał jest w kopii zapasowej' : ''}`);
+      return h;
+    };
+
+    for (let i = 0; i < rows.length; i++) {
+      ctx.check();
+      const r = rows[i];
+      const e = r.entry;
+      const tmp = path.join(work, `o-${i}.tmp`);
+      try {
+        if (r.status === 'missing') {
+          counts.missing++;
+          files.push({ path: r.path, status: 'missing', error: 'Nie znaleziono pliku źródłowego w folderze głównym' });
+          ctx.log('warn', `✗ brak pliku źródłowego: ${r.path}`);
+          done += (r.sourceSize || 0) + (r.targetSize || 0);
+          continue;
+        }
+
+        if (r.type === 'add' && r.rootAbs) {
+          // plik „bez zmian” z patcha, który istnieje w folderze głównym
+          const same = (await C.hashFile(r.rootAbs, ['sha256'], { ctx })).sha256;
+          done += r.targetSize || 0;
+          if (same === e.targetSha256) {
+            counts.already++;
+            files.push({ path: r.finalRel, status: 'already' });
+            ctx.log('info', `= bez zmian: ${r.finalRel}`);
+            if (mode === 'folder') {
+              await U.ensureDir(path.dirname(U.safeJoin(destBase, r.finalRel)));
+              await fsp.copyFile(r.rootAbs, U.safeJoin(destBase, r.finalRel));
+            }
+            continue;
+          }
+          ctx.log('warn', `! plik w folderze głównym różni się od wersji z patcha – zostanie zastąpiony: ${r.finalRel}`);
+        }
+
+        if (r.type === 'add') {
+          report('Zapisywanie nowego pliku', r.path, i, 0);
+          const rs = await patch.openStream(e.entry);
+          const h = C.createHasher(algosOf(e.targetHashes));
+          let n = 0;
+          await pipeline(
+            rs,
+            new Transform({
+              transform(chunk, _e, cb) {
+                if (ctx.cancelled) return cb(new U.CancelError());
+                h.update(chunk);
+                n += chunk.length;
+                done += chunk.length;
+                report('Zapisywanie nowego pliku', r.path, i, r.targetSize ? n / r.targetSize : 1);
+                cb(null, chunk);
+              },
+            }),
+            fs.createWriteStream(tmp)
+          );
+          const gotAdd = h.digest();
+          const badAdd = C.diffHashes(wantTarget(e), gotAdd);
+          if (badAdd.length) throw new Error(`Suma kontrolna nowego pliku się nie zgadza (${algoNames(badAdd)}) – patch uszkodzony?`);
+          const destAdd = await finalize(tmp, r.finalRel);
+          const hashesAdd = verifyWritten ? await verifyDisk(destAdd, e, r.finalRel, i) : gotAdd;
+          counts.added++;
+          files.push({ path: r.finalRel, status: 'added', hashes: hashesAdd });
+          ctx.log('info', `+ ${r.finalRel}`);
+          continue;
+        }
+
+        // delta
+        let seen = 0;
+        const total1 = (r.sourceSize || 0) + (r.targetSize || 0) || 1;
+        report('Weryfikacja pliku źródłowego', r.rootRel, i, 0);
+        const srcH = await C.hashFile(r.rootAbs, algosOf(e.sourceHashes), {
+          ctx,
+          onBytes: (n) => {
+            done += n;
+            seen += n;
+            report('Weryfikacja pliku źródłowego', r.rootRel, i, seen / total1);
+          },
+        });
+        done += Math.max(0, (r.sourceSize || 0) - seen);
+        const srcSha = srcH.sha256;
+        const srcBad = srcSha === e.sourceSha256 ? C.diffHashes(wantSource(e), srcH) : ['sha256'];
+        if (srcSha === e.targetSha256) {
+          counts.already++;
+          files.push({ path: r.finalRel, status: 'already' });
+          ctx.log('info', `✓ już załatany: ${r.finalRel}`);
+          if (mode === 'folder') {
+            await U.ensureDir(path.dirname(U.safeJoin(destBase, r.finalRel)));
+            await fsp.copyFile(r.rootAbs, U.safeJoin(destBase, r.finalRel));
+          }
+          done += r.targetSize || 0;
+          continue;
+        }
+        if (srcBad.length && !force) {
+          counts.mismatch++;
+          files.push({ path: r.finalRel, status: 'mismatch', error: `Plik źródłowy różni się od oryginału użytego do zbudowania patcha (inna wersja?) – niezgodne sumy: ${algoNames(srcBad)}`, hashes: srcH });
+          ctx.log('warn', `✗ zła wersja pliku źródłowego (niezgodne sumy: ${algoNames(srcBad)}): ${r.rootRel}`);
+          done += r.targetSize || 0;
+          continue;
+        }
+        if (srcBad.length) ctx.log('warn', `! wymuszono patchowanie mimo niezgodnej sumy: ${r.rootRel}`);
+
+        const src = await U.prepareSource(r.rootAbs, ctx);
+        let res;
+        try {
+          const input = await patch.openStream(e.entry);
+          let outN = 0;
+          res = await xdelta.decode({
+            source: src.path,
+            input,
+            output: tmp,
+            options: {
+              secondary: 'default',
+              srcWindowMB: Math.max(Number(patch.manifest.options && patch.manifest.options.srcWindowMB) || 64, 64),
+            },
+            ctx,
+            onOut: (n) => {
+              done += n;
+              outN += n;
+              report('Stosowanie delty (xdelta3)', r.rootRel, i, ((r.sourceSize || 0) + outN) / total1);
+            },
+          });
+        } finally {
+          await src.cleanup();
+        }
+        if (res.sha256 !== e.targetSha256) {
+          await fsp.unlink(tmp).catch(() => {});
+          throw new Error('Weryfikacja wyniku nie powiodła się (SHA-256 różni się od oczekiwanego)');
+        }
+        const destP = await finalize(tmp, r.finalRel);
+        const hashesP = verifyWritten ? await verifyDisk(destP, e, r.finalRel, i) : { sha256: res.sha256 };
+        counts.patched++;
+        files.push({ path: r.finalRel, status: 'patched', hashes: hashesP });
+        ctx.log('info', `✓ ${r.finalRel}`);
+      } catch (err) {
+        if (err.cancelled) throw err;
+        counts.failed++;
+        files.push({ path: r.finalRel || r.path, status: 'error', error: err.message });
+        ctx.log('error', `Błąd przy "${r.path}": ${err.message}`);
+        await fsp.unlink(tmp).catch(() => {});
+      }
+    }
+
+    ctx.progress({ stage: 'done', label: 'Gotowe', overall: 1 }, true);
+    const okCount = counts.patched + counts.added + counts.already;
+    const ok = counts.failed === 0 && okCount > 0;
+    ctx.log(ok ? 'success' : 'warn', `Zakończono: załatane ${counts.patched}, nowe ${counts.added}, już załatane ${counts.already}, brak ${counts.missing}, zła wersja ${counts.mismatch}, błędy ${counts.failed}`);
+    return {
+      ok,
+      mode,
+      outDir: destBase,
+      backupDir: backupUsed ? backupRoot : null,
+      verifiedWritten: verifyWritten,
+      counts,
+      files,
+      durationMs: Date.now() - started,
+    };
+  } finally {
+    patch.close();
+    await U.removeDir(work);
+  }
+}
+
+/**
+ * Sprawdza integralność patcha BEZ oryginałów: dla każdego wpisu porównuje CRC-32 z nagłówka ZIP oraz SHA-256
+ * zapisane w manifeście (suma delty `entrySha256` albo suma pliku `targetSha256` dla wpisów `add`).
+ */
+async function verifyPatch({ patchFile }, ctx) {
+  if (!patchFile) throw new Error('Nie wskazano pliku patcha.');
+  const patch = await patchfile.openPatch(patchFile);
+  try {
+    const files = patch.manifest.files;
+    let total = 1;
+    for (const f of files) total += f.patchSize || 0;
+    let done = 0;
+    const rows = [];
+    let bad = 0;
+    for (let i = 0; i < files.length; i++) {
+      ctx.check();
+      const f = files[i];
+      const info = patch.entryInfo(f.entry);
+      const row = { path: f.path, entry: f.entry, size: f.patchSize || 0, status: 'ok', checks: [] };
+      if (!info) {
+        row.status = 'bad';
+        row.error = 'Brak wpisu w archiwum patcha';
+      } else {
+        const rs = await patch.openStream(f.entry);
+        const h = C.createHasher(['crc32', 'sha256']);
+        let seen = 0;
+        for await (const chunk of rs) {
+          if (ctx.cancelled) throw new U.CancelError();
+          h.update(chunk);
+          done += chunk.length;
+          seen += chunk.length;
+          ctx.progress({ stage: 'hash', label: 'Sprawdzanie integralności patcha', file: f.path, fileIndex: i, fileCount: files.length, fileFrac: f.patchSize ? seen / f.patchSize : 1, overall: Math.min(0.99, done / total) });
+        }
+        const got = h.digest();
+        const crcOk = parseInt(got.crc32, 16) === (info.crc32 >>> 0);
+        row.checks.push({ algo: 'crc32', ok: crcOk });
+        if (!crcOk) row.error = 'CRC-32 wpisu ZIP nie zgadza się (uszkodzony plik patcha)';
+        const want = f.type === 'delta' ? f.entrySha256 : f.targetSha256;
+        if (want) {
+          const shaOk = got.sha256 === want;
+          row.checks.push({ algo: 'sha256', ok: shaOk });
+          if (!shaOk) row.error = (row.error ? row.error + '; ' : '') + 'SHA-256 wpisu nie zgadza się z manifestem';
+        }
+        if (f.patchSize && seen !== f.patchSize) row.error = (row.error ? row.error + '; ' : '') + `rozmiar wpisu ${seen} ≠ ${f.patchSize}`;
+        if (row.error) row.status = 'bad';
+      }
+      if (row.status === 'bad') {
+        bad++;
+        ctx.log('error', `✗ ${f.path}: ${row.error}`);
+      }
+      rows.push(row);
+    }
+    ctx.progress({ stage: 'done', label: 'Gotowe', overall: 1 }, true);
+    const legacy = files.filter((f) => f.type === 'delta' && !f.entrySha256).length;
+    ctx.log(bad ? 'error' : 'success', bad ? `Patch jest USZKODZONY: ${bad} z ${files.length} wpisów nie przeszło kontroli` : `Patch jest nienaruszony (${files.length} wpisów sprawdzono)`);
+    if (legacy) ctx.log('info', `${legacy} wpisów delta z patcha w starszym formacie – sprawdzono tylko CRC-32 archiwum ZIP.`);
+    return { ok: bad === 0, checked: files.length, bad, legacy, embedded: !!patch.embedded, rows };
+  } finally {
+    patch.close();
+  }
+}
+
+/** Sumy kontrolne samego pliku patcha (.xdp albo całego .exe oraz – dla .exe – wbudowanego patcha osobno). */
+async function patchHashes({ patchFile }, ctx) {
+  const algos = ['crc32', 'md5', 'sha1', 'sha256'];
+  const st = await fsp.stat(patchFile);
+  const out = { file: patchFile, size: st.size, hashes: await C.hashFile(patchFile, algos, { ctx }) };
+  if (/\.exe$/i.test(patchFile)) {
+    const foot = await require('./exe.cjs').readFooter(patchFile).catch(() => null);
+    if (foot) {
+      out.payloadSize = foot.payloadLen;
+      out.payloadHashes = await C.hashRange(patchFile, foot.stubLen, foot.payloadLen, algos, { ctx });
+    }
+  }
+  return out;
+}
+
+module.exports = { inspect, analyze, run, verifyPatch, patchHashes };
