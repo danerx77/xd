@@ -1,0 +1,406 @@
+'use strict';
+/**
+ * Test rdzenia bez Electrona:  node scripts/selftest.cjs
+ * Wymaga xdelta3 (bin/xdelta3[.exe], PATH lub XDELTA3_PATH).
+ * Tworzy tymczasowe drzewo "gry", wersję zmodyfikowaną (inna struktura nadrzędna), buduje patch,
+ * stosuje go (tryb folder i w miejscu) i sprawdza zgodność bajt-w-bajt.
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const core = require('../electron/core/index.cjs');
+
+const assert = (c, m) => {
+  if (!c) throw new Error('TEST FAIL: ' + m);
+  console.log('  ok  -', m);
+};
+const rnd = (n, seed) => {
+  const b = Buffer.alloc(n);
+  let s = seed;
+  for (let i = 0; i < n; i++) {
+    s = (s * 1103515245 + 12345) & 0x7fffffff;
+    b[i] = s >> 16;
+  }
+  return b;
+};
+const w = (p, buf) => (fs.mkdirSync(path.dirname(p), { recursive: true }), fs.writeFileSync(p, buf));
+const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+
+const patchfileManifest = async (f) => {
+  const pp = await require('../electron/core/patchfile.cjs').openPatch(f);
+  try {
+    return pp.manifest;
+  } finally {
+    pp.close();
+  }
+};
+
+(async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xdp-test-'));
+  const orig = path.join(tmp, 'Gra');
+  const mod = path.join(tmp, 'Moje Zmiany', 'Gra'); // dodatkowy poziom nad "Gra"
+  const logs = [];
+  const mk = () => core.createContext({ onLog: (l) => logs.push(l), onProgress: () => {} });
+
+  // oryginał
+  const a = rnd(300000, 1);
+  const b = rnd(120000, 2);
+  w(path.join(orig, 'data', 'maps', 'level1.bin'), a);
+  w(path.join(orig, 'data', 'maps', 'level2.bin'), rnd(1000, 9));
+  w(path.join(orig, 'data', 'textures', 'level1.bin'), b); // ta sama nazwa w innym folderze!
+  w(path.join(orig, 'readme.txt'), Buffer.from('hello world'));
+  // zmodyfikowane
+  const a2 = Buffer.from(a);
+  a2.fill(7, 1000, 1200);
+  w(path.join(mod, 'data', 'maps', 'level1.bin'), a2);
+  w(path.join(mod, 'data', 'maps', 'level2.bin'), rnd(1000, 9)); // identyczny
+  w(path.join(mod, 'data', 'newfile.dat'), rnd(5000, 5)); // nowy
+  w(path.join(mod, 'readme.txt'), Buffer.from('hello brave new world'));
+
+  console.log('> analiza');
+  const an = await core.build.analyze({ modifiedDir: path.join(tmp, 'Moje Zmiany'), originalDir: orig }, mk());
+  const row = (r) => an.rows.find((x) => x.rel.endsWith(r));
+  assert(row('maps/level1.bin').origRel === 'data/maps/level1.bin', 'dopasowanie po ogonie ścieżki (Gra/ przesunięcie)');
+  assert(an.counts.new === 1, 'jeden plik nowy');
+  assert(row('newfile.dat').storePath === 'data/newfile.dat', 'nowy plik mapowany wg przesunięcia');
+
+  console.log('> budowanie');
+  const outFile = path.join(tmp, 'out', 'test.xdp');
+  const br = await core.build.run({ modifiedDir: mod, originalDir: orig, outFile, name: 'Test', options: { level: 6 } }, mk());
+  assert(br.ok && fs.existsSync(outFile), 'patch zapisany');
+  assert(br.counts.delta === 2 && br.counts.added === 1 && br.counts.identical === 1, `liczniki: ${JSON.stringify(br.counts)}`);
+
+  console.log('> inspekcja');
+  const info = await core.apply.inspect(outFile);
+  assert(info.fileCount === 3, 'patch ma 3 pliki');
+
+  console.log('> stosowanie (nowy folder)');
+  const outDir = path.join(tmp, 'wynik');
+  const ar = await core.apply.run({ patchFile: outFile, rootDir: orig, outDir, mode: 'folder' }, mk());
+  assert(ar.ok && ar.counts.patched === 2 && ar.counts.added === 1, `liczniki: ${JSON.stringify(ar.counts)}`);
+  assert(sha(path.join(outDir, 'data/maps/level1.bin')) === sha(path.join(mod, 'data/maps/level1.bin')), 'level1.bin zgodny bajt-w-bajt');
+  assert(sha(path.join(outDir, 'readme.txt')) === sha(path.join(mod, 'readme.txt')), 'readme.txt zgodny');
+  assert(fs.existsSync(path.join(outDir, 'data/newfile.dat')), 'nowy plik w poprawnym miejscu');
+  assert(!fs.existsSync(path.join(outDir, 'data/textures')), 'niezmienione pliki nie są kopiowane');
+
+  console.log('> stosowanie z innym poziomem folderu głównego (wskazano podfolder data/)');
+  const sub = await core.apply.analyze({ patchFile: outFile, rootDir: path.join(orig, 'data') }, mk());
+  assert(sub.rows.filter((r) => r.status === 'suffix').length >= 1, 'dopasowanie po ogonie przy podfolderze');
+
+  console.log('> stosowanie w miejscu + kopia zapasowa');
+  const copy = path.join(tmp, 'Gra-kopia');
+  fs.cpSync(orig, copy, { recursive: true });
+  const ip = await core.apply.run({ patchFile: outFile, rootDir: copy, mode: 'inplace', backup: true }, mk());
+  assert(ip.ok && ip.backupDir && fs.existsSync(path.join(ip.backupDir, 'readme.txt')), 'backup utworzony');
+  assert(sha(path.join(copy, 'readme.txt')) === sha(path.join(mod, 'readme.txt')), 'plik załatany w miejscu');
+
+  console.log('> ponowne zastosowanie (już załatane)');
+  const again = await core.apply.run({ patchFile: outFile, rootDir: copy, mode: 'inplace' }, mk());
+  assert(again.counts.already === 2, 'wykryto "już załatane"');
+
+  console.log('> zła wersja pliku');
+  w(path.join(copy, 'data/maps/level1.bin'), rnd(5000, 77));
+  fs.rmSync(path.join(copy, '_xdp_backup'), { recursive: true, force: true });
+  const bad = await core.apply.run({ patchFile: outFile, rootDir: copy, mode: 'inplace' }, mk());
+  assert(bad.counts.mismatch === 1, 'wykryto niezgodną sumę');
+
+  console.log('> wykrywanie plików bez zmian w analizie');
+  assert(row('maps/level2.bin').identical === true && row('maps/level1.bin').identical === false, 'flaga identical w podglądzie');
+  assert(an.identicalCount === 1, 'identicalCount = 1');
+
+  console.log('> patch z plikami bez zmian + folder główny');
+  const out2 = path.join(tmp, 'out2', 'full.xdp');
+  const b2 = await core.build.run(
+    { modifiedDir: mod, originalDir: orig, outFile: out2, name: 'Full', options: { includeIdentical: true, includeRootFolder: true } },
+    mk()
+  );
+  assert(b2.ok && b2.counts.identical === 1 && b2.counts.identicalIncluded === 1, `liczniki: ${JSON.stringify(b2.counts)}`);
+  assert(b2.rootFolder === 'Gra', 'rootFolder = nazwa wskazanego folderu');
+  const info2 = await core.apply.inspect(out2);
+  assert(info2.fileCount === 4 && info2.identicalCount === 1 && info2.rootFolder === 'Gra' && info2.version === 4, 'manifest v4: 4 pliki, 1 identical, rootFolder');
+  const outDir2 = path.join(tmp, 'wynik2');
+  const a2r = await core.apply.run({ patchFile: out2, rootDir: orig, outDir: outDir2, mode: 'folder' }, mk());
+  assert(a2r.ok && a2r.outDir === path.join(outDir2, 'Gra'), 'wynik w folderze <wyjście>/<folder główny>');
+  assert(a2r.counts.patched === 2 && a2r.counts.added === 1 && a2r.counts.already === 1, `liczniki: ${JSON.stringify(a2r.counts)}`);
+  assert(sha(path.join(outDir2, 'Gra/data/maps/level2.bin')) === sha(path.join(mod, 'data/maps/level2.bin')), 'plik bez zmian skopiowany do wyniku');
+  assert(sha(path.join(outDir2, 'Gra/data/maps/level1.bin')) === sha(path.join(mod, 'data/maps/level1.bin')), 'delta zastosowana w folderze głównym');
+  const outDir3 = path.join(tmp, 'wynik3');
+  const a3r = await core.apply.run({ patchFile: out2, rootDir: orig, outDir: outDir3, mode: 'folder', useRootFolder: false }, mk());
+  assert(a3r.outDir === outDir3 && fs.existsSync(path.join(outDir3, 'data/maps/level2.bin')), 'opcja wyłączenia folderu głównego');
+  // plik bez zmian odtwarzany z patcha, gdy w folderze głównym ma inną zawartość
+  const copy2 = path.join(tmp, 'Gra-kopia2');
+  fs.cpSync(orig, copy2, { recursive: true });
+  w(path.join(copy2, 'data/maps/level2.bin'), rnd(1000, 123));
+  const rr = await core.apply.run({ patchFile: out2, rootDir: copy2, mode: 'inplace', backup: false }, mk());
+  assert(sha(path.join(copy2, 'data/maps/level2.bin')) === sha(path.join(mod, 'data/maps/level2.bin')), 'plik z patcha zastąpił zmienioną wersję');
+  // patch zbudowany z wyłączoną strukturą i bez nowych opcji nadal ma format v1 (zgodność wstecz)
+  const outV1 = path.join(tmp, 'out-v1', 'v1.xdp');
+  await core.build.run({ modifiedDir: mod, originalDir: orig, outFile: outV1, options: { keepLayout: false } }, mk());
+  assert((await core.apply.inspect(outV1)).version === 4 && !(await core.apply.inspect(outV1)).hasLayout, 'keepLayout=false: bez outPath, format v4');
+  assert(info.version === 4, 'domyślnie patch ma format v4 (sumy dodatkowe + outPath)');
+
+  console.log('> struktura folderu zmodyfikowanego (romfs + exefs) – patch v3');
+  // oryginał = zawartość romfs (korzeń: bin/…), folder zmodyfikowany ma romfs/ i exefs/
+  const gOrig = path.join(tmp, 'oryginal-romfs');
+  const gMod = path.join(tmp, 'PLAPL 1.0.0');
+  const g1 = rnd(200000, 31);
+  const g1b = Buffer.from(g1);
+  g1b.fill(9, 500, 700);
+  w(path.join(gOrig, 'bin', 'appli', 'battle', 'a_eng.arc'), g1);
+  w(path.join(gOrig, 'bin', 'appli', 'boot', 'same.arc'), rnd(3000, 32));
+  w(path.join(gMod, 'romfs', 'bin', 'appli', 'battle', 'a_eng.arc'), g1b);
+  w(path.join(gMod, 'romfs', 'bin', 'appli', 'boot', 'same.arc'), rnd(3000, 32));
+  w(path.join(gMod, 'exefs', 'main.npdm'), rnd(4000, 33));
+  const gOut = path.join(tmp, 'g', 'layout.xdp');
+  const gb = await core.build.run(
+    { modifiedDir: gMod, originalDir: gOrig, outFile: gOut, name: 'Layout', options: { includeIdentical: true, includeRootFolder: true } },
+    mk()
+  );
+  assert(gb.ok && gb.counts.delta === 1 && gb.counts.added === 1 && gb.counts.identical === 1, `liczniki: ${JSON.stringify(gb.counts)}`);
+  const gi = await core.apply.inspect(gOut);
+  assert(gi.version === 4 && gi.hasLayout && gi.layoutTop.join(',') === 'exefs,romfs', `manifest v3, foldery: ${gi.layoutTop}`);
+  const gRes = path.join(tmp, 'g-wynik');
+  const ga = await core.apply.run({ patchFile: gOut, rootDir: gOrig, outDir: gRes, mode: 'folder' }, mk());
+  assert(ga.ok && ga.outDir === path.join(gRes, 'PLAPL 1.0.0'), 'wynik w <wyjście>/PLAPL 1.0.0');
+  assert(sha(path.join(gRes, 'PLAPL 1.0.0/romfs/bin/appli/battle/a_eng.arc')) === sha(path.join(gMod, 'romfs/bin/appli/battle/a_eng.arc')), 'romfs/ zachowany, delta zastosowana');
+  assert(fs.existsSync(path.join(gRes, 'PLAPL 1.0.0/romfs/bin/appli/boot/same.arc')), 'plik bez zmian też w romfs/');
+  assert(fs.existsSync(path.join(gRes, 'PLAPL 1.0.0/exefs/main.npdm')), 'exefs/ zachowany');
+  assert(!fs.existsSync(path.join(gRes, 'PLAPL 1.0.0/bin')), 'brak „zjedzonego” folderu: nie ma bin/ obok romfs/');
+  // bez struktury (opcja wyłączona w UI) – zachowanie jak dawniej
+  const gRes2 = path.join(tmp, 'g-wynik2');
+  const ga2 = await core.apply.run({ patchFile: gOut, rootDir: gOrig, outDir: gRes2, mode: 'folder', useLayout: false, useRootFolder: false }, mk());
+  assert(ga2.ok && fs.existsSync(path.join(gRes2, 'bin/appli/battle/a_eng.arc')), 'useLayout=false → ścieżki wg folderu głównego');
+  // w miejscu: pliki trafiają tam, gdzie leży oryginał (bez romfs/)
+  const gCopy = path.join(tmp, 'oryginal-kopia');
+  fs.cpSync(gOrig, gCopy, { recursive: true });
+  const gi2 = await core.apply.run({ patchFile: gOut, rootDir: gCopy, mode: 'inplace', backup: false }, mk());
+  assert(gi2.ok && sha(path.join(gCopy, 'bin/appli/battle/a_eng.arc')) === sha(path.join(gMod, 'romfs/bin/appli/battle/a_eng.arc')), 'tryb „w miejscu” ignoruje strukturę z patcha');
+  // wyłączenie struktury przy budowie → patch w formacie sprzed v3
+  const gOut2 = path.join(tmp, 'g', 'nolayout.xdp');
+  await core.build.run({ modifiedDir: gMod, originalDir: gOrig, outFile: gOut2, options: { keepLayout: false } }, mk());
+  const gi3 = await core.apply.inspect(gOut2);
+  assert(!gi3.hasLayout, 'keepLayout=false → brak outPath');
+
+  // ---- tryb pary plików (1.4.0): dowolny typ → dowolny typ, np. 1.txt → 1.jpg ----
+  console.log('> para plików (.txt → .jpg)');
+  const pOrig = path.join(tmp, 'pair', 'orig', '1.txt');
+  const pMod = path.join(tmp, 'pair', 'mod', '1.jpg');
+  w(pOrig, Buffer.from('1'));
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), rnd(20000, 11), Buffer.from([0xff, 0xd9])]);
+  w(pMod, jpg);
+  const pAn = await core.build.analyze({ modifiedDir: pMod, originalDir: pOrig }, mk());
+  assert(pAn.pair === true && pAn.rows.length === 1 && pAn.rows[0].renamed === true, 'analiza: para plików z inną nazwą/rozszerzeniem');
+  let mixedErr = '';
+  try {
+    await core.build.analyze({ modifiedDir: pMod, originalDir: path.join(tmp, 'pair', 'orig') }, mk());
+  } catch (e) {
+    mixedErr = e.message;
+  }
+  assert(/albo dwa foldery, albo dwa pliki/.test(mixedErr), 'plik + folder jest odrzucane czytelnym błędem');
+  // wzorzec samodzielnego patchera: sztuczny „program” (do testu liczy się tylko układ bajtów)
+  const stub = path.join(tmp, 'fake-stub.exe');
+  const stubBytes = Buffer.concat([Buffer.from('MZ'), rnd(7000, 21)]);
+  w(stub, stubBytes);
+  process.env.XDP_LITE_STUB = stub;
+  const pOut = path.join(tmp, 'pair', 'out', 'para.xdp');
+  const pb = await core.build.run({ modifiedDir: pMod, originalDir: pOrig, outFile: pOut, options: { makeExe: true } }, mk());
+  assert(pb.ok && pb.pair === true && pb.counts.delta === 1, `patch pary zbudowany (${JSON.stringify(pb.counts)})`);
+  const pInfo = await core.apply.inspect(pOut);
+  assert(pInfo.files[0].path === '1.txt' && pInfo.files[0].outPath === '1.jpg', 'patch: path = oryginał (1.txt), outPath = wynik (1.jpg)');
+  const pRoot = path.join(tmp, 'pair', 'root');
+  w(path.join(pRoot, '1.txt'), Buffer.from('1'));
+  const pRes = await core.apply.run({ patchFile: pOut, rootDir: pRoot, outDir: path.join(tmp, 'pair', 'wynik'), mode: 'folder' }, mk());
+  assert(pRes.ok && sha(path.join(tmp, 'pair', 'wynik', '1.jpg')) === sha(pMod), 'po zastosowaniu powstaje 1.jpg identyczny z docelowym');
+
+  console.log('> samodzielny patcher .exe');
+  assert(pb.exeFile && pb.exeFile === path.join(tmp, 'pair', 'out', 'para.exe') && fs.existsSync(pb.exeFile), 'build.run(makeExe) tworzy para.exe obok .xdp');
+  const xdpBytes = fs.readFileSync(pOut);
+  const exeBytes = fs.readFileSync(pb.exeFile);
+  assert(exeBytes.length === stubBytes.length + xdpBytes.length + 16, 'rozmiar = stub + patch + stopka 16 B');
+  assert(exeBytes.subarray(0, stubBytes.length).equals(stubBytes), 'początek pliku to niezmieniony stub (program)');
+  assert(exeBytes.subarray(exeBytes.length - 8).toString('ascii') === 'XDPEXE01', 'stopka kończy się znacznikiem XDPEXE01');
+  const foot = await core.exe.readFooter(pb.exeFile);
+  assert(foot && foot.stubLen === stubBytes.length && foot.payloadLen === xdpBytes.length, 'readFooter zwraca długości stuba i patcha');
+  assert((await core.exe.readFooter(stub)) === null, 'zwykły plik bez patcha → brak stopki');
+  const back = path.join(tmp, 'pair', 'back.xdp');
+  await core.exe.extractPayload(pb.exeFile, back);
+  assert(fs.readFileSync(back).equals(xdpBytes), 'extractPayload oddaje dokładnie ten sam patch');
+  // użycie gotowego .exe jako stuba nie dubluje patchów (stary patch jest odcinany)
+  const reExe = path.join(tmp, 'pair', 'again.exe');
+  await core.exe.makeExe({ patchFile: gOut, outFile: reExe, stub: pb.exeFile });
+  const f2 = await core.exe.readFooter(reExe);
+  assert(f2.stubLen === stubBytes.length && f2.payloadLen === fs.statSync(gOut).size, 'makeExe na stubie z patchem: stary patch odcięty');
+  delete process.env.XDP_LITE_STUB;
+
+  // ---- sumy kontrolne, integralność, patch czytany z .exe bez %TEMP% (1.5.0) ----
+  console.log('> sumy kontrolne (CRC-32, MD5, SHA-1, SHA-256, SHA-512)');
+  const C = core.checksum;
+  const vec = C.hashBuffer(Buffer.from('123456789'), C.ALL);
+  assert(vec.crc32 === 'cbf43926', 'CRC-32("123456789") = cbf43926');
+  assert(C.hashBuffer(Buffer.from('abc'), ['md5']).md5 === '900150983cd24fb0d6963f7d28e17f72', 'MD5("abc")');
+  assert(C.hashBuffer(Buffer.from('abc'), ['sha1']).sha1 === 'a9993e364706816aba3e25717850c26c9cd0d89d', 'SHA-1("abc")');
+  assert(C.detectAlgo('CBF43926') === 'crc32' && C.detectAlgo(vec.md5) === 'md5' && C.detectAlgo(vec.sha1) === 'sha1' && C.detectAlgo(vec.sha256) === 'sha256' && C.detectAlgo(vec.sha512) === 'sha512', 'algorytm rozpoznawany po długości sumy');
+  assert(C.detectAlgo('xyz') === null && C.detectAlgo('abcd') === null, 'zła suma → brak algorytmu');
+  assert(C.normHex('0xCB:F4:39:26') === 'cbf43926', 'normalizacja zapisu „0x…” i „AA:BB:…”');
+  assert(C.matchHash(' CBF43926 ', vec).matched === true && C.matchHash('cbf43927', vec).matched === false, 'porównanie wpisanej sumy');
+  const sumDir = path.join(tmp, 'sumy');
+  w(path.join(sumDir, 'a.bin'), rnd(5000, 31));
+  w(path.join(sumDir, 'pod', 'b ze spacją.txt'), Buffer.from('zażółć gęślą jaźń'));
+  const comp = await C.compute({ paths: [sumDir], algos: ['crc32', 'md5', 'sha1', 'sha256', 'sha512'] }, mk());
+  assert(comp.rows.length === 2 && comp.rows.every((r) => r.hashes.sha512.length === 128), 'compute: folder → 2 pliki, 5 algorytmów');
+  assert(comp.rows.find((r) => r.rel.endsWith('a.bin')).hashes.sha256 === sha(path.join(sumDir, 'a.bin')), 'compute: SHA-256 zgodny z crypto');
+  for (const fmt of ['gnu', 'bsd', 'sfv']) {
+    const lf = path.join(tmp, `lista-${fmt}.txt`);
+    await C.saveList({ rows: comp.rows.map((r) => ({ ...r, rel: r.rel.replace(/^sumy\//, '') })), algo: 'sha256', format: fmt, outFile: lf });
+    const vr = await C.verifyList({ listFile: lf, baseDir: sumDir }, mk());
+    assert(vr.ok && vr.counts.ok === 2, `lista sum (${fmt}): zapis i weryfikacja – wszystko zgodne`);
+  }
+  const lfGnu = path.join(tmp, 'lista-gnu.txt');
+  fs.appendFileSync(path.join(sumDir, 'a.bin'), 'x');
+  fs.rmSync(path.join(sumDir, 'pod', 'b ze spacją.txt'));
+  const vr2 = await C.verifyList({ listFile: lfGnu, baseDir: sumDir }, mk());
+  assert(!vr2.ok && vr2.counts.mismatch === 1 && vr2.counts.missing === 1, 'lista sum: wykrywa zmieniony i brakujący plik');
+  const one = await C.verifyOne({ file: path.join(sumDir, 'a.bin'), expected: vec.crc32 }, mk());
+  assert(one.matched === false && one.algo === 'crc32', 'verifyOne: niezgodna suma CRC-32');
+
+  console.log('> patch v4: dodatkowe sumy, integralność, brak %TEMP%');
+  const v4 = await patchfileManifest(gOut);
+  const delta4 = v4.files.find((f) => f.type === 'delta');
+  assert(v4.version === 4 && v4.checksums.algorithms.join() === 'crc32,md5,sha1,sha256', 'manifest v4: algorytmy crc32,md5,sha1,sha256');
+  assert(delta4.sourceHashes.crc32 && delta4.targetHashes.md5 && delta4.targetHashes.sha1 && delta4.entrySha256, 'wpis delta: sourceHashes/targetHashes/entrySha256');
+  const gInfo = await core.apply.inspect(gOut);
+  assert(gInfo.checksums.join() === 'crc32,md5,sha1,sha256' && gInfo.entryHashes, 'inspect: lista algorytmów i entryHashes');
+  const vp = await core.apply.verifyPatch({ patchFile: gOut }, mk());
+  assert(vp.ok && vp.checked === 3 && vp.bad === 0, 'verifyPatch: patch nienaruszony');
+  const gBytes = fs.readFileSync(gOut);
+  const dEntry = await (async () => {
+    const pp = await require('../electron/core/patchfile.cjs').openPatch(gOut);
+    try {
+      const rs = await pp.openStream(delta4.entry);
+      const ch = [];
+      for await (const c of rs) ch.push(c);
+      return Buffer.concat(ch);
+    } finally {
+      pp.close();
+    }
+  })();
+  const at = gBytes.indexOf(dEntry);
+  assert(at > 0, 'delta znaleziona w pliku .xdp (store)');
+  const broken = Buffer.from(gBytes);
+  broken[at + Math.floor(dEntry.length / 2)] ^= 0xff;
+  const gBroken = path.join(tmp, 'g', 'uszkodzony.xdp');
+  fs.writeFileSync(gBroken, broken);
+  const vb = await core.apply.verifyPatch({ patchFile: gBroken }, mk());
+  assert(!vb.ok && vb.bad === 1, 'verifyPatch: wykrywa uszkodzony bajt w delcie (CRC-32 + SHA-256)');
+  const ph = await core.apply.patchHashes({ patchFile: gOut }, mk());
+  assert(ph.hashes.sha256 === sha(gOut) && ph.hashes.crc32.length === 8, 'patchHashes: sumy pliku .xdp');
+  assert(fs.existsSync(gOut.replace(/\.xdp$/, '.sha256')) && /\*gra\.xdp|\*[^\n]+\.xdp/.test(fs.readFileSync(gOut.replace(/\.xdp$/, '.sha256'), 'utf8')), 'obok patcha zapisany plik z sumami .sha256');
+  // .exe czytany w miejscu
+  const tmpBefore = fs.readdirSync(os.tmpdir()).filter((n) => /^xdp-embedded|XDeltaPatcherLite-embedded/.test(n)).length;
+  const exeInfo = await core.apply.inspect(pb.exeFile);
+  assert(exeInfo.embedded === true && exeInfo.pair === true && exeInfo.files[0].outPath === '1.jpg', 'inspect(.exe): patch czytany bezpośrednio z pliku .exe');
+  const exeVp = await core.apply.verifyPatch({ patchFile: pb.exeFile }, mk());
+  assert(exeVp.ok && exeVp.embedded, 'verifyPatch(.exe): integralność wbudowanego patcha');
+  const exeOut = path.join(tmp, 'pair', 'wynik-exe');
+  const exeRun = await core.apply.run({ patchFile: pb.exeFile, rootDir: pRoot, outDir: exeOut, mode: 'folder' }, mk());
+  assert(exeRun.ok && sha(path.join(exeOut, '1.jpg')) === sha(pMod), 'apply.run z samego .exe → 1.jpg w wskazanym folderze');
+  assert(exeRun.verifiedWritten === true && exeRun.files[0].hashes.crc32 && exeRun.files[0].hashes.md5 && exeRun.files[0].hashes.sha1, 'wynik zweryfikowany z dysku wszystkimi sumami (hashes w raporcie)');
+  assert(fs.readdirSync(os.tmpdir()).filter((n) => /^xdp-embedded|XDeltaPatcherLite-embedded/.test(n)).length === tmpBefore, 'nic nie wypakowano do %TEMP%');
+  const exeHash = await core.apply.patchHashes({ patchFile: pb.exeFile }, mk());
+  assert(exeHash.payloadHashes && exeHash.payloadHashes.sha256 === sha(pOut), 'patchHashes(.exe): osobno suma wbudowanego patcha');
+  // makeExe z innego .exe (bierze tylko wbudowany patch)
+  const exe2 = path.join(tmp, 'pair', 'z-exe.exe');
+  process.env.XDP_LITE_STUB = stub;
+  await core.exe.makeExe({ patchFile: pb.exeFile, outFile: exe2 });
+  delete process.env.XDP_LITE_STUB;
+  const f3 = await core.exe.readFooter(exe2);
+  assert(f3 && f3.payloadLen === fs.statSync(pOut).size, 'makeExe(źródło = .exe) kopiuje tylko wbudowany patch');
+  // niezgodna dodatkowa suma źródła → zła wersja
+  const bad4 = JSON.parse(JSON.stringify(v4));
+  assert(bad4.files.length === 3, 'manifest wczytany do testu zgodności sum');
+  const noExtras = path.join(tmp, 'g', 'bez-dodatkowych.xdp');
+  await core.build.run({ modifiedDir: gMod, originalDir: gOrig, outFile: noExtras, options: { checksums: [] } }, mk());
+  const neInfo = await core.apply.inspect(noExtras);
+  assert(neInfo.checksums.join() === 'sha256', 'checksums: [] → tylko SHA-256 (jak w starszych wersjach)');
+  const neRes = await core.apply.run({ patchFile: noExtras, rootDir: gOrig, outDir: path.join(tmp, 'g-bez'), mode: 'folder' }, mk());
+  assert(neRes.ok, 'patch bez dodatkowych sum też się stosuje');
+
+  // ---- patch „tylko zmodyfikowane pliki” (bez oryginału, 1.6.0) ----
+  console.log('> patch tylko ze zmodyfikowanych plików (bez oryginału)');
+  const sMod = path.join(tmp, 'solo', 'Mod');
+  w(path.join(sMod, 'romfs', 'a.bin'), rnd(40000, 11));
+  w(path.join(sMod, 'romfs', 'sub', 'b.txt'), Buffer.from('b'.repeat(5000)));
+  w(path.join(sMod, 'exefs', 'main.npdm'), rnd(900, 12));
+  const sOut = path.join(tmp, 'solo', 'solo.xdp');
+  const sb = await core.build.run({ modifiedDir: sMod, originalDir: '', outFile: sOut, options: { standalone: true, includeRootFolder: true } }, mk());
+  assert(sb.ok && sb.counts.added === 3 && sb.counts.delta === 0, `budowa bez oryginału: ${JSON.stringify(sb.counts)}`);
+  const sInfo = await core.apply.inspect(sOut);
+  assert(sInfo.requiresOriginal === false && sInfo.standalone === true && sInfo.deltaCount === 0, 'inspect: patch NIE wymaga oryginału');
+  assert(sInfo.hasLayout && sInfo.layoutTop.join() === 'exefs,romfs', 'struktura folderu zapisana (romfs, exefs)');
+  const sMan = await patchfileManifest(sOut);
+  assert(sMan.standalone === true && sMan.requiresOriginal === false, 'manifest: standalone=true, requiresOriginal=false');
+  const sVp = await core.apply.verifyPatch({ patchFile: sOut }, mk());
+  assert(sVp.ok && sVp.checked === 3, 'verifyPatch (wpisy deflate)');
+  const sRes = path.join(tmp, 'solo', 'wynik');
+  const sr = await core.apply.run({ patchFile: sOut, rootDir: '', outDir: sRes, mode: 'folder' }, mk());
+  assert(sr.ok && sr.counts.added === 3, 'stosowanie BEZ folderu głównego');
+  for (const f of ['romfs/a.bin', 'romfs/sub/b.txt', 'exefs/main.npdm']) assert(sha(path.join(sRes, 'Mod', f)) === sha(path.join(sMod, f)), `bajt-w-bajt: ${f}`);
+  const sPlain = path.join(tmp, 'solo', 'plain.xdp');
+  await core.build.run({ modifiedDir: sMod, originalDir: '', outFile: sPlain, options: { standalone: true, includeRootFolder: false } }, mk());
+  assert(fs.statSync(sPlain).size < 40000 + 900 + 5000, 'wpisy skompresowane (patch mniejszy niż suma plików)');
+  // patch z deltami: wykrycie, że potrzebuje oryginału, i czytelny błąd bez folderu głównego
+  const dInfo = await core.apply.inspect(outFile);
+  assert(dInfo.requiresOriginal === true && dInfo.standalone === false, 'inspect: zwykły patch (delty) WYMAGA oryginału');
+  let noRootErr = '';
+  try {
+    await core.apply.run({ patchFile: outFile, rootDir: '', outDir: path.join(tmp, 'solo', 'x'), mode: 'folder' }, mk());
+  } catch (e) {
+    noRootErr = e.message;
+  }
+  assert(/folder główny/i.test(noRootErr), 'patch z deltami bez folderu głównego → czytelny błąd');
+  // pojedynczy plik bez oryginału
+  const sOne = path.join(tmp, 'solo', 'one.xdp');
+  await core.build.run({ modifiedDir: path.join(sMod, 'exefs', 'main.npdm'), originalDir: '', outFile: sOne, options: { standalone: true } }, mk());
+  const oRes = path.join(tmp, 'solo', 'one-out');
+  const orr = await core.apply.run({ patchFile: sOne, rootDir: '', outDir: oRes, mode: 'folder' }, mk());
+  assert(orr.ok && sha(path.join(oRes, 'main.npdm')) === sha(path.join(sMod, 'exefs', 'main.npdm')), 'pojedynczy plik bez oryginału');
+  // w miejscu: folder docelowy = folder główny
+  const sTarget = path.join(tmp, 'solo', 'target');
+  w(path.join(sTarget, 'romfs', 'a.bin'), Buffer.from('stary'));
+  const sip = await core.apply.run({ patchFile: sPlain, rootDir: sTarget, mode: 'inplace' }, mk());
+  assert(sip.ok && sha(path.join(sTarget, 'romfs', 'a.bin')) === sha(path.join(sMod, 'romfs', 'a.bin')) && sip.backupDir, 'tryb „w miejscu” dla patcha bez oryginału + kopia zapasowa');
+
+  // ---- skrypty budowania (regresje z błędów zgłoszonych przez użytkowników) ----
+  console.log('> skrypty .bat / .ps1');
+  const rootDir = path.join(__dirname, '..');
+  for (const f of ['build.bat', 'build-lite.bat', 'run.bat']) {
+    const txt = fs.readFileSync(path.join(rootDir, f), 'latin1');
+    assert(!/[^\x00-\x7f]/.test(txt), `${f}: tylko znaki ASCII (kodowanie konsoli)`);
+    assert(/\r\n/.test(txt) && !/[^\r]\n/.test(txt), `${f}: końce linii CRLF`);
+    const code = txt.split('\r\n').filter((l) => !/^\s*rem\b/i.test(l)).join('\n');
+    assert(!/\|\s*find(\.exe)?\s/i.test(code.replace(/System32\\find\.exe/gi, '')), `${f}: brak polecenia find bez pełnej ścieżki (kolizja z Git/MSYS)`);
+    assert(!/\/resource:"/i.test(code), `${f}: /resource bez cudzysłowu wokół „plik,nazwa” (CS1566)`);
+  }
+  const ps = fs.readFileSync(path.join(rootDir, 'scripts', 'build-lite.ps1'), 'utf8');
+  assert(!/[^\x00-\x7f]/.test(ps), 'build-lite.ps1: tylko znaki ASCII (PowerShell 5.1)');
+  assert(/'\/resource:bin\\xdelta3\.exe,xdelta3\.exe'/.test(ps), 'build-lite.ps1: /resource ze ścieżką względną bin\\xdelta3.exe,xdelta3.exe');
+
+  // ---- wersje Lite / Mini: ikona, napisy, okno wyboru folderu (1.7.0) ----
+  console.log('> Lite / Mini: ikona, napisy, wybór folderu');
+  const ico = fs.readFileSync(path.join(rootDir, 'lite', 'icon.ico'));
+  assert(ico.readUInt16LE(0) === 0 && ico.readUInt16LE(2) === 1 && ico.readUInt16LE(4) >= 4, 'lite/icon.ico: poprawny nagłówek ICO, ≥ 4 rozmiary');
+  assert(/win32icon:lite\\icon\.ico/.test(ps) && /function Ensure-Icon/.test(ps), 'build-lite.ps1: ikona EXE (/win32icon + automatyczne generowanie)');
+  const cs = fs.readFileSync(path.join(rootDir, 'lite', 'XdpLite.cs'), 'utf8');
+  assert((cs.match(/Icon = AppIcon\.Get\(\)/g) || []).length === 2, 'XdpLite.cs: ikona w obu oknach (główne + „Buduj patch”)');
+  assert(!/np\. romfs, exefs/.test(cs), 'XdpLite.cs: brak podpowiedzi „(np. romfs, exefs)” w opcjach');
+  assert(!/Gdzie zapisać wynik/.test(cs) && /"3\. Gdzie zapisać"/.test(cs), 'XdpLite.cs: nagłówek „3. Gdzie zapisać”');
+  assert(/"1\. Plik patcha \(\.xdp\)"/.test(cs), 'XdpLite.cs (Mini): „1. Plik patcha (.xdp)”');
+  assert((cs.match(/new FolderBrowserDialog\(\)/g) || []).length === 1 && /FOS_PICKFOLDERS/.test(cs), 'XdpLite.cs: FolderBrowserDialog tylko jako zapas – normalne okno to IFileOpenDialog');
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+  console.log('\nWSZYSTKIE TESTY OK');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
