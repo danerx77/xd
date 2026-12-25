@@ -1,0 +1,75 @@
+# (1.18.0) Konfiguracja electron-builder dla LINUKSA i macOS – pełny program (xdelta3 + HDiffPatch).
+# Użycie (zwykle przez ./build.sh):
+#   Linux:  npx electron-builder --linux AppImage tar.gz --x64 --config electron-builder-unix.yml   (deb: dopisz „deb”)
+#   macOS:  npx electron-builder --mac dmg zip --arm64    --config electron-builder-unix.yml        (Intel: --x64) – tylko na komputerze z macOS
+# Konfiguracja Windows (electron-builder.yml) i jej testy pozostają bez zmian; binarki tego systemu leżą w bin/ BEZ rozszerzenia .exe
+# (xdelta3, hdiffz, hpatchz – pobiera je scripts/get-xdelta.cjs i scripts/get-hdiffpatch.cjs).
+appId: pl.xdelta.folderpatcher
+productName: XDelta Folder Patcher
+copyright: XDelta Folder Patcher
+asar: true
+
+directories:
+  output: release
+  buildResources: build
+
+extraMetadata:
+  main: electron/main.cjs
+  description: Nowoczesny GUI do tworzenia i stosowania patchy xdelta3 i HDiffPatch dla całych folderów
+  author: XDelta Folder Patcher
+  desktopName: xdelta-folder-patcher.desktop    # id okna / WM_CLASS (Linux) – powiązanie okna z wpisem .desktop
+
+files:
+  - dist/**
+  - electron/**
+  - build/icon.png
+  - package.json
+  - VERSION   # numer wersji programu – package.json bywa nadpisany szablonem (0.0.0)
+  - "!**/*.map"
+  # biblioteki interfejsu są już wbudowane w dist/ (Vite) – nie pakujemy ich drugi raz
+  - "!node_modules/{react,react-dom,scheduler,lucide-react,clsx,tailwind-merge}/**"
+
+# xdelta3, hdiffz i hpatchz muszą leżeć poza asar (inaczej nie da się ich uruchomić); wzorce .exe (XdpApply.exe…) są tylko dla Windows – tu ich nie pakujemy
+extraResources:
+  - from: bin
+    to: bin
+    filter:
+      - xdelta3
+      - hdiffz
+      - hpatchz
+
+linux:
+  icon: build/icon.png
+  executableName: xdelta-folder-patcher   # bez tego plik wykonywalny nazywałby się jak package.json (react-vite-tailwind)
+  syncDesktopName: true
+  category: Utility
+  maintainer: XDelta Folder Patcher <noreply@example.com>
+  synopsis: Patche xdelta3 / HDiffPatch dla całych folderów
+  target:
+    - target: AppImage
+    - target: tar.gz
+  artifactName: XDelta-Folder-Patcher-${version}-linux-${arch}.${ext}
+
+# AppImage nie ma SUID-owego chrome-sandbox – main.cjs wyłącza wtedy piaskownicę systemową (XDP_NO_SANDBOX / APPIMAGE)
+appImage:
+  artifactName: XDelta-Folder-Patcher-${version}-linux-${arch}.AppImage
+
+deb:
+  artifactName: XDelta-Folder-Patcher-${version}-linux-${arch}.deb
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.utilities
+  # bez płatnego certyfikatu Apple: program jest niepodpisany (patrz AGENTS.md §20 – pierwsze uruchomienie: prawy przycisk → Otwórz)
+  # podpis „ad hoc” (wymagany przez Apple Silicon przy aplikacjach pobranych z internetu): XDP_MAC_ADHOC=1 ./build.sh
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+    - target: zip
+  artifactName: XDelta-Folder-Patcher-${version}-mac-${arch}.${ext}
+
+dmg:
+  title: XDelta Folder Patcher ${version}
+  artifactName: XDelta-Folder-Patcher-${version}-mac-${arch}.dmg

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Launcher trybu konsolowego (Linux / macOS / Android-Termux / serwery) - uruchamia scripts/xdp-cli.cjs.
+# Uzycie:  ./xdp doctor | info | build | apply | check | hash | raw   (./xdp --help)
+# Mozna zrobic dowiazanie:  ln -s "$PWD/xdp" ~/.local/bin/xdp   (Termux: $PREFIX/bin/xdp)
+self="$0"
+while [ -h "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+dir="$(cd "$(dirname "$self")" && pwd)"
+command -v node >/dev/null 2>&1 || { echo "[BLAD] Brak Node.js (>= 18). Linux: apt install nodejs / macOS: brew install node / Termux: pkg install nodejs" >&2; exit 1; }
+exec node "$dir/scripts/xdp-cli.cjs" "$@"

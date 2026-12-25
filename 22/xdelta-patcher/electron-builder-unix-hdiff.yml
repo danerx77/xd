@@ -1,0 +1,69 @@
+# (1.18.0) Wydanie "HDiff Folder Patcher" (tylko HDiffPatch) dla LINUKSA i macOS – odpowiednik electron-builder-hdiff.yml (Windows).
+# Użycie (zwykle przez ./build-hdiff.sh):
+#   Linux:  npx electron-builder --linux AppImage tar.gz --x64 --config electron-builder-unix-hdiff.yml
+#   macOS:  npx electron-builder --mac dmg zip --arm64          --config electron-builder-unix-hdiff.yml
+appId: pl.xdelta.hdifffolderpatcher
+productName: HDiff Folder Patcher
+copyright: HDiff Folder Patcher
+asar: true
+
+directories:
+  output: release
+  buildResources: build
+
+extraMetadata:
+  main: electron/main.cjs
+  description: Nowoczesny GUI do tworzenia i stosowania patchy HDiffPatch dla całych folderów
+  author: HDiff Folder Patcher
+  desktopName: hdiff-folder-patcher.desktop    # id okna / WM_CLASS (Linux) – powiązanie okna z wpisem .desktop
+  xdpFlavor: hdiff          # wydanie "hdiff" – flavor.cjs czyta to pole z package.json (silnik wyłącznie HDiffPatch)
+
+files:
+  - dist/**
+  - electron/**
+  - build/icon.png
+  - package.json
+  - VERSION   # numer wersji programu – package.json bywa nadpisany szablonem (0.0.0)
+  - "!**/*.map"
+  - "!node_modules/{react,react-dom,scheduler,lucide-react,clsx,tailwind-merge}/**"
+
+# hdiffz i hpatchz muszą leżeć poza asar; wydanie hdiff nie używa xdelta3
+extraResources:
+  - from: bin
+    to: bin
+    filter:
+      - hdiffz
+      - hpatchz
+
+linux:
+  icon: build/icon.png
+  executableName: hdiff-folder-patcher   # bez tego plik wykonywalny nazywałby się jak package.json (react-vite-tailwind)
+  syncDesktopName: true
+  category: Utility
+  maintainer: HDiff Folder Patcher <noreply@example.com>
+  synopsis: Patche HDiffPatch dla całych folderów
+  target:
+    - target: AppImage
+    - target: tar.gz
+  artifactName: HDiff-Folder-Patcher-${version}-linux-${arch}.${ext}
+
+appImage:
+  artifactName: HDiff-Folder-Patcher-${version}-linux-${arch}.AppImage
+
+deb:
+  artifactName: HDiff-Folder-Patcher-${version}-linux-${arch}.deb
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.utilities
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+    - target: zip
+  artifactName: HDiff-Folder-Patcher-${version}-mac-${arch}.${ext}
+
+dmg:
+  title: HDiff Folder Patcher ${version}
+  artifactName: HDiff-Folder-Patcher-${version}-mac-${arch}.dmg
