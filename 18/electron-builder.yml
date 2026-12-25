@@ -1,0 +1,46 @@
+# Konfiguracja electron-builder (package.json nie jest modyfikowany – wszystko jest tutaj).
+appId: pl.xdelta.folderpatcher
+productName: XDelta Folder Patcher
+copyright: XDelta Folder Patcher
+asar: true
+
+directories:
+  output: release
+  buildResources: build
+
+extraMetadata:
+  main: electron/main.cjs
+  description: Nowoczesny GUI do tworzenia i stosowania patchy xdelta3 i HDiffPatch dla całych folderów
+  author: XDelta Folder Patcher
+
+files:
+  - dist/**
+  - electron/**
+  - build/icon.png
+  - package.json
+  - "!**/*.map"
+  # biblioteki interfejsu są już wbudowane w dist/ (Vite) – nie pakujemy ich drugi raz
+  - "!node_modules/{react,react-dom,scheduler,lucide-react,clsx,tailwind-merge}/**"
+
+# xdelta3.exe, hdiffz.exe i hpatchz.exe (HDiffPatch) muszą leżeć poza asar (inaczej nie da się ich uruchomić)
+# XdpApply.exe (LITE MINI) i XdpLite.exe (LITE) to wzorce samodzielnych patcherow .exe - sa opcjonalne, filtr nie zglasza bledu, gdy ich brak
+# (od 1.13.0 hdiffz/hpatchz sa tez w paczce - wczesniej ich brakowalo i spakowany program zglaszal "brak HDiffPatch"; gdy mimo to ich nie ma,
+#  program pobiera je sam do folderu danych uzytkownika - patrz electron/core/hdiffpatch.cjs: install())
+extraResources:
+  - from: bin
+    to: bin
+    filter:
+      - xdelta3.exe
+      - hdiffz.exe
+      - hpatchz.exe
+      - XdpApply.exe
+      - XdpLite.exe
+
+win:
+  icon: build/icon.png
+  target:
+    - target: portable
+      arch: [x64]
+
+portable:
+  artifactName: XDelta-Folder-Patcher-${version}-portable.exe
